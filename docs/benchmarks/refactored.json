@@ -1,0 +1,130 @@
+{
+  "environment": {
+    "python": "3.11.9",
+    "system": "Windows",
+    "qt": "6.11.1"
+  },
+  "workload": {
+    "events": 2000,
+    "repeats": 5,
+    "network": false,
+    "qt_platform": "offscreen"
+  },
+  "structure": {
+    "scope": "app/",
+    "python_files": 47,
+    "source_bytes": 497124
+  },
+  "cases": {
+    "model_batched": {
+      "median_ms": 6.912,
+      "samples_ms": [
+        5.663,
+        4.773,
+        10.001,
+        7.372,
+        6.912
+      ],
+      "insert_signals": 32,
+      "retained": 500
+    },
+    "model_without_batching": {
+      "median_ms": 74.982,
+      "samples_ms": [
+        83.776,
+        72.451,
+        69.43,
+        75.626,
+        74.982
+      ],
+      "insert_signals": 2000,
+      "retained": 500
+    },
+    "sprites_cached": {
+      "median_ms": 29.221,
+      "samples_ms": [
+        33.909,
+        27.249,
+        24.349,
+        29.221,
+        32.845
+      ],
+      "requests": 512,
+      "unique_texts": 32
+    },
+    "sprites_without_cache": {
+      "median_ms": 222.333,
+      "samples_ms": [
+        276.024,
+        222.333,
+        241.39,
+        218.255,
+        206.261
+      ],
+      "requests": 512,
+      "unique_texts": 32
+    },
+    "filter_scan": {
+      "median_ms": 8.172,
+      "samples_ms": [
+        7.877,
+        11.625,
+        7.415,
+        8.172,
+        8.357
+      ],
+      "accepted": 689,
+      "scanned": 2000
+    },
+    "filter_scan_qt_roles": {
+      "median_ms": 53.78,
+      "samples_ms": [
+        51.199,
+        53.78,
+        55.098,
+        51.112,
+        54.623
+      ],
+      "accepted": 689,
+      "scanned": 2000
+    },
+    "recorder": {
+      "median_ms": 93.583,
+      "samples_ms": [
+        74.034,
+        80.293,
+        93.583,
+        122.137,
+        96.741
+      ],
+      "events": 2000,
+      "admission_samples_ms": [
+        3.073,
+        3.257,
+        4.23,
+        2.948,
+        5.402
+      ],
+      "admission_median_ms": 3.257
+    },
+    "recorder_synchronous_asdict": {
+      "median_ms": 139.981,
+      "samples_ms": [
+        139.981,
+        122.244,
+        154.613,
+        137.552,
+        142.395
+      ],
+      "events": 2000,
+      "admission_samples_ms": [
+        87.325,
+        76.594,
+        78.652,
+        79.585,
+        92.088
+      ],
+      "admission_median_ms": 79.585
+    }
+  }
+}

@@ -1,0 +1,181 @@
+{
+  "qt": "6.11.1",
+  "window_count": 4,
+  "phases": {
+    "warmup": {
+      "seconds": 6.002,
+      "paint_ms": {
+        "count": 84,
+        "total": 195.709,
+        "median": 0.846,
+        "p95": 2.03,
+        "max": 44.195
+      },
+      "mpv_render_ms": {
+        "count": 80,
+        "total": 188.142,
+        "median": 0.775,
+        "p95": 3.072,
+        "max": 44.096
+      },
+      "loop_gap_ms": {
+        "count": 36,
+        "total": 5989.958,
+        "median": 15.801,
+        "p95": 25.268,
+        "max": 5423.357
+      }
+    },
+    "playing": {
+      "seconds": 2.209,
+      "paint_ms": {
+        "count": 264,
+        "total": 225.819,
+        "median": 0.795,
+        "p95": 1.274,
+        "max": 2.581
+      },
+      "mpv_render_ms": {
+        "count": 264,
+        "total": 205.778,
+        "median": 0.722,
+        "p95": 1.176,
+        "max": 2.469
+      },
+      "loop_gap_ms": {
+        "count": 137,
+        "total": 2195.902,
+        "median": 16.053,
+        "p95": 22.405,
+        "max": 30.829
+      }
+    },
+    "playing_with_danmaku": {
+      "seconds": 2.198,
+      "paint_ms": {
+        "count": 711,
+        "total": 747.725,
+        "median": 0.911,
+        "p95": 1.706,
+        "max": 10.753
+      },
+      "mpv_render_ms": {
+        "count": 711,
+        "total": 487.656,
+        "median": 0.59,
+        "p95": 1.15,
+        "max": 7.47
+      },
+      "loop_gap_ms": {
+        "count": 137,
+        "total": 2197.3,
+        "median": 15.616,
+        "p95": 22.644,
+        "max": 28.085
+      }
+    },
+    "paused_with_danmaku": {
+      "seconds": 2.203,
+      "paint_ms": {
+        "count": 552,
+        "total": 262.272,
+        "median": 0.417,
+        "p95": 0.845,
+        "max": 3.251
+      },
+      "mpv_render_ms": {
+        "count": 552,
+        "total": 97.091,
+        "median": 0.143,
+        "p95": 0.34,
+        "max": 1.93
+      },
+      "loop_gap_ms": {
+        "count": 136,
+        "total": 2188.578,
+        "median": 15.332,
+        "p95": 21.848,
+        "max": 31.258
+      }
+    },
+    "hidden": {
+      "seconds": 0.815,
+      "paint_ms": {
+        "count": 0,
+        "total": 0,
+        "median": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "mpv_render_ms": {
+        "count": 0,
+        "total": 0,
+        "median": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "loop_gap_ms": {
+        "count": 52,
+        "total": 809.862,
+        "median": 15.352,
+        "p95": 16.327,
+        "max": 30.17
+      }
+    },
+    "restore_and_resize": {
+      "seconds": 1.03,
+      "paint_ms": {
+        "count": 328,
+        "total": 317.81,
+        "median": 0.882,
+        "p95": 1.615,
+        "max": 2.721
+      },
+      "mpv_render_ms": {
+        "count": 328,
+        "total": 210.873,
+        "median": 0.578,
+        "p95": 1.085,
+        "max": 2.096
+      },
+      "loop_gap_ms": {
+        "count": 58,
+        "total": 1029.294,
+        "median": 16.158,
+        "p95": 31.856,
+        "max": 56.804
+      }
+    }
+  },
+  "windows": [
+    {
+      "frame_saved": true,
+      "hwdec": "no",
+      "render_drops": 0,
+      "decode_drops": 0,
+      "active_danmaku": 7
+    },
+    {
+      "frame_saved": true,
+      "hwdec": "no",
+      "render_drops": 0,
+      "decode_drops": 0,
+      "active_danmaku": 7
+    },
+    {
+      "frame_saved": true,
+      "hwdec": "no",
+      "render_drops": 0,
+      "decode_drops": 0,
+      "active_danmaku": 7
+    },
+    {
+      "frame_saved": true,
+      "hwdec": "no",
+      "render_drops": 0,
+      "decode_drops": 0,
+      "active_danmaku": 7
+    }
+  ],
+  "errors": []
+}

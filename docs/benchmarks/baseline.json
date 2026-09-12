@@ -1,0 +1,91 @@
+{
+  "environment": {
+    "python": "3.11.9",
+    "system": "Windows",
+    "qt": "6.11.1"
+  },
+  "workload": {
+    "events": 2000,
+    "repeats": 5,
+    "network": false,
+    "qt_platform": "offscreen"
+  },
+  "structure": {
+    "python_files": 197,
+    "source_bytes": 7704891
+  },
+  "cases": {
+    "model_batched": {
+      "median_ms": 6.54,
+      "samples_ms": [
+        6.151,
+        6.54,
+        6.338,
+        7.445,
+        7.384
+      ],
+      "insert_signals": 32,
+      "retained": 500
+    },
+    "model_without_batching": {
+      "median_ms": 69.838,
+      "samples_ms": [
+        55.099,
+        85.821,
+        90.789,
+        69.838,
+        58.898
+      ],
+      "insert_signals": 2000,
+      "retained": 500
+    },
+    "sprites_cached": {
+      "median_ms": 32.773,
+      "samples_ms": [
+        32.454,
+        31.053,
+        34.418,
+        34.428,
+        32.773
+      ],
+      "requests": 512,
+      "unique_texts": 32
+    },
+    "sprites_without_cache": {
+      "median_ms": 328.351,
+      "samples_ms": [
+        328.351,
+        343.129,
+        323.064,
+        317.166,
+        338.362
+      ],
+      "requests": 512,
+      "unique_texts": 32
+    },
+    "filter_scan": {
+      "median_ms": 79.64,
+      "samples_ms": [
+        113.852,
+        97.496,
+        79.258,
+        79.64,
+        73.548
+      ],
+      "accepted": 689,
+      "scanned": 2000
+    },
+    "recorder": {
+      "median_ms": 209.366,
+      "samples_ms": [
+        209.366,
+        213.844,
+        185.231,
+        166.15,
+        218.321
+      ],
+      "admission_ms": 137.646,
+      "events": 2000
+    }
+  }
+}

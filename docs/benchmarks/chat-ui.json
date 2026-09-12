@@ -1,0 +1,36 @@
+{
+  "workload": {
+    "unique_messages": 400,
+    "layout_requests": 4000,
+    "logical_width": 360,
+    "repeats": 5
+  },
+  "layout_ms": {
+    "cached": {
+      "median": 3.954,
+      "samples": [
+        3.955,
+        3.954,
+        3.346,
+        6.908,
+        3.267
+      ]
+    },
+    "uncached": {
+      "median": 282.171,
+      "samples": [
+        411.525,
+        284.189,
+        262.753,
+        282.171,
+        258.103
+      ]
+    }
+  },
+  "view_updates": {
+    "source_batches": 10,
+    "inserted_events": 400,
+    "scroll_to_bottom_calls": 1
+  },
+  "limitations": "Synthetic text shaping and one event-loop burst; not live FPS, latency or CPU usage."
+}

@@ -70,7 +70,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $release = Invoke-RestMethod -Uri \
+          $release = Invoke-RestMethod -Uri `
             'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest'
           $devAsset = $release.assets |
             Where-Object {
@@ -137,6 +137,9 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: ${{ needs.prepare.outputs.release_name }}
           generate_release_notes: false
-          body_path: docs/release-notes/v3.51.md
+          body: |
+            DD Monitor ${{ needs.prepare.outputs.app_version }}
+
+            See the repository release notes for the changes included in this version.
           files: release-assets/*.zip
           fail_on_unmatched_files: true

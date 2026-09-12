@@ -3,3 +3,4 @@
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 addopts = "-q"
+minversion = "8.0"

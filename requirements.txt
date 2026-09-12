@@ -4,8 +4,8 @@ certifi>=2024.0.0
 chardet>=5.0.0
 dnspython>=2.4.0
 idna>=3.6
-PySide6>=6.5.0
-python-mpv>=0.5.2
+PySide6>=6.10.0,<7
+python-mpv>=1.0.8,<2
 requests>=2.31.0
 urllib3>=2.0.0
 aiohttp>=3.9.0
@@ -14,7 +14,6 @@ qrcode[pil]>=7.4.0
 pure-protobuf~=3.1.2
 yarl>=1.9.0
 bilibili-api-python>=17.0.0,<18.0.0
-# qfluentwidgets_pro（vendored 于项目内）运行时依赖
 darkdetect>=0.8.0
 platformdirs>=3.0.0
 pywin32>=306; sys_platform == "win32"

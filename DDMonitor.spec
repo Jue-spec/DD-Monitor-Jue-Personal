@@ -1,12 +1,28 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import sys
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
 block_cipher = None
-a_bilibili_hiddenimports = collect_submodules('bilibili_api.clients')
+# Windows resolves system DLLs before PATH. Match that order during dependency
+# analysis so an unrelated toolchain's icuuc.dll cannot shadow the Windows ICU
+# ABI used by current Qt wheels. PyInstaller excludes the resolved system DLL.
+if sys.platform == 'win32':
+    _system32 = Path(os.environ['SystemRoot']) / 'System32'
+    os.environ['PATH'] = str(_system32) + os.pathsep + os.environ.get('PATH', '')
 
-# PySide6 exclude modules — 只保留 QtCore/QtGui/QtWidgets/QtOpenGLWidgets
-# QtWebEngine（Chromium 内核，~200MB）和其余 Addons 全部排除
+a_bilibili_hiddenimports = collect_submodules('bilibili_api.clients')
+_pyside_dir = Path(__import__('PySide6').__file__).parent
+_runtime_dlls = [(str(_pyside_dir / name), 'PySide6') for name in (
+    'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
+    'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll')
+    if (_pyside_dir / name).exists()]
+
+# 保留控件、OpenGL 嵌入以及社区 UI 库必需的 QtSvg / QtXml。
 pyqt_exc = [
+    # Optional scientific/UI stacks pulled by third-party hooks but unused by DD Monitor.
+    'torch', 'torchvision', 'torchaudio', 'matplotlib', 'pandas', 'pytest',
     'PySide6.Qt3DAnimation',
     'PySide6.Qt3DCore',
     'PySide6.Qt3DExtras',
@@ -40,7 +56,6 @@ pyqt_exc = [
     'PySide6.QtSensors',
     'PySide6.QtSerialPort',
     'PySide6.QtSql',
-    'PySide6.QtSvg',
     'PySide6.QtSvgWidgets',
     'PySide6.QtTest',
     'PySide6.QtTextToSpeech',
@@ -50,14 +65,13 @@ pyqt_exc = [
     'PySide6.QtWebEngineWidgets',
     'PySide6.QtWebSockets',
     'PySide6.QtWinExtras',
-    'PySide6.QtXml',
     'PySide6.QtXmlPatterns'
 ]
 
 
 a = Analysis(['DD监控室.py'],
              pathex=[],
-             binaries=[],
+             binaries=_runtime_dlls,
              datas=[
                 ('resources/splash.jpg', 'resources'),
                 ('resources/vtb.csv', 'resources'),
@@ -82,8 +96,8 @@ exe = EXE(pyz,
           bootloader_ignore_signals=False,
           strip=False,
           upx=False,
-          icon='favicon.ico',
-          console=False )
+          icon='favicon.ico' if sys.platform == 'win32' else None,
+          console=bool(os.environ.get('DDMONITOR_BUILD_CONSOLE')))
 coll = COLLECT(exe,
                a.binaries,
                a.zipfiles,
@@ -92,3 +106,11 @@ coll = COLLECT(exe,
                upx=False,
                upx_exclude=[],
                name='DDMonitor')
+
+if sys.platform == 'darwin':
+    app = BUNDLE(coll,
+                 name='DDMonitor.app',
+                 icon='favicon.ico',
+                 bundle_identifier='com.github.zhimingshenjun.ddmonitor',
+                 info_plist={'NSPrincipalClass': 'NSApplication',
+                             'CFBundleName': 'DDMonitor'})

@@ -3,8 +3,10 @@
 .vscode/
 .idea/
 venv/
+.venv/
+work/
 
-# AI 开发辅助工具（本地工作区，不纳入同步）
+# 本地开发辅助工具（不纳入同步）
 .workbuddy/
 .claude/
 
@@ -28,8 +30,8 @@ config.json
 plugins/
 *.dll
 
-# Reasonix 本地工具配置
+# 本地工具配置
 reasonix.toml
 
-# qfluentwidgets 运行时配置
+# Qt 运行时配置
 config/

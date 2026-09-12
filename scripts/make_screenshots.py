@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""README 截图生成器 — 离屏渲染真实 UI 并保存到 docs/。
+"""README 截图生成器 — 在原生图形会话中验证 UI 并保存到 docs/。
 
 用法（项目根目录，需图形会话）：
     set PATH=%CD%;%PATH%   (Windows，保证 libmpv-2.dll 可加载)
@@ -15,14 +15,17 @@ import os
 import shutil
 import sys
 import tempfile
+import faulthandler
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 sys.path.insert(0, ROOT)
+faulthandler.enable()
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDockWidget, QLabel, QProgressBar  # noqa: E402
-from PySide6.QtGui import QFont  # noqa: E402
+from PySide6.QtGui import QFont, QFontDatabase  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
 # ---- 隔离配置：复制真实配置结构到临时目录，避免污染用户数据 ----
 _tmp_root = tempfile.mkdtemp(prefix="ddmon_shot_")
@@ -50,7 +53,9 @@ app = QApplication(sys.argv)
 from app.ui.uikit_bridge import init_uikit, set_theme  # noqa: E402
 
 init_uikit()
-app.setFont(QFont("微软雅黑", 9))
+if sys.platform == "win32":
+    QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
+app.setFont(QFont("Microsoft YaHei", 9))
 
 from app.danmaku.events import DanmakuEvent  # noqa: E402
 from app.ui.layout_config import layoutList  # noqa: E402
@@ -165,32 +170,36 @@ assert mainWindow.scrollArea.verticalScrollBar().maximum() > 0
 mainWindow.grab().save(os.path.join(ROOT, "logs", "screenshot-top-dock.png"))
 print("verified top-dock navigation and scrolling")
 
-# 通过用户可用命令恢复默认左右停靠，再验证其余窗口入口。
+# 通过用户可用命令恢复默认顶部并排停靠，再验证其余窗口入口。
 mainWindow.resetDockLayout()
 app.processEvents()
-assert mainWindow.dockWidgetArea(mainWindow.controlDock) == Qt.LeftDockWidgetArea
-assert mainWindow.dockWidgetArea(mainWindow.cardDock) == Qt.RightDockWidgetArea
+assert mainWindow.dockWidgetArea(mainWindow.controlDock) == Qt.TopDockWidgetArea
+assert mainWindow.dockWidgetArea(mainWindow.cardDock) == Qt.TopDockWidgetArea
+assert mainWindow.controlDock.geometry().right() < mainWindow.cardDock.geometry().left()
 assert mainWindow.controlDock.isVisible() and mainWindow.cardDock.isVisible()
 
 # 保存/恢复必须真的覆盖后续移动，而不只是当前几何看起来正确。
-mainWindow.addDockWidget(Qt.TopDockWidgetArea, mainWindow.controlDock)
-mainWindow.addDockWidget(Qt.TopDockWidgetArea, mainWindow.cardDock)
+mainWindow.addDockWidget(Qt.LeftDockWidgetArea, mainWindow.controlDock)
+mainWindow.addDockWidget(Qt.RightDockWidgetArea, mainWindow.cardDock)
 app.processEvents()
 mainWindow.loadDockLayout()
 app.processEvents()
-assert mainWindow.dockWidgetArea(mainWindow.controlDock) == Qt.LeftDockWidgetArea
-assert mainWindow.dockWidgetArea(mainWindow.cardDock) == Qt.RightDockWidgetArea
+assert mainWindow.dockWidgetArea(mainWindow.controlDock) == Qt.TopDockWidgetArea
+assert mainWindow.dockWidgetArea(mainWindow.cardDock) == Qt.TopDockWidgetArea
+assert mainWindow.controlDock.geometry().right() < mainWindow.cardDock.geometry().left()
 
-# 全局画质/解码等旧菜单命令必须保留可达入口。
-mainWindow.navigationInterface.widget("options").click()
+# 合并后的工作区菜单仍提供布局、停靠和预设命令。
+mainWindow.navigationInterface.widget("workspace").click()
 app.processEvents()
 assert mainWindow.optionMenu.isVisible()
 mainWindow.optionMenu.close()
 
-# 布局方式必须能从顶部导航直达，而不是依赖已经移除的隐藏菜单栏。
-mainWindow.navigationInterface.widget("layout").click()
+# 从工作区菜单的真实 action 打开按需创建的布局面板。
+mainWindow.optionMenu.actions()[0].trigger()
 app.processEvents()
 assert mainWindow.layoutSettingPanel.isVisible()
+QTest.qWait(220)
+mainWindow.layoutSettingPanel.grab().save(os.path.join(docs_dir, "screenshot-layouts.png"))
 mainWindow.layoutSettingPanel.sendLayout(11)
 app.processEvents()
 assert mainWindow.mainLayout.count() == len(layoutList[11])
@@ -201,7 +210,7 @@ app.processEvents()
 # 点击顶部导航打开完整设置面板，并验证关闭后复用同一实例。
 mainWindow.navigationInterface.widget("settings").click()
 settings = mainWindow._settingsDialog
-app.processEvents()
+QTest.qWait(220)
 settings.grab().save(os.path.join(docs_dir, "screenshot-settings.png"))
 print("saved screenshot-settings.png")
 settings.close()
@@ -210,15 +219,21 @@ mainWindow.openSettingsDialog()
 assert mainWindow._settingsDialog is settings
 settings.close()
 
-# 弹幕设置同样从顶部导航直达完整面板并复用实例。
-mainWindow.navigationInterface.widget("danmaku").click()
-global_danmu_panel = mainWindow._globalDanmuPanel
-app.processEvents()
-assert global_danmu_panel.isVisible()
-global_danmu_panel.close()
+# 旧弹幕入口与统一设置共用实例，语义路由不依赖旧页码。
 mainWindow.openGlobalDanmuSetting()
-assert mainWindow._globalDanmuPanel is global_danmu_panel
-global_danmu_panel.close()
+QTest.qWait(220)
+assert mainWindow._settingsDialog is settings
+assert settings.tabWidget.currentIndex() == 1
+settings.close()
+QTest.qWait(100)  # Deliver native dialog-close/window-state messages before the next user action.
+
+mainWindow.fullScreen()
+QTest.qWait(100)
+assert mainWindow.isFullScreen() and mainWindow.navigationInterface.isHidden(), (
+    mainWindow.windowState(), mainWindow.navigationInterface.isHidden())
+mainWindow.fullScreen()
+QTest.qWait(100)
+assert not mainWindow.isFullScreen() and mainWindow.navigationInterface.isVisible()
 
 # 弹幕机工作台：通过播放器统一事件入口注入离线事件，覆盖分类、搜索、
 # 礼物/上舰样式和模型批处理，不触发真实网络连接。
@@ -227,6 +242,8 @@ demo_video.roomID = "demo"
 demo_video._activeDanmuConnectionId = 1
 for event in (
     DanmakuEvent(room_id="demo", connection_id=1, text="今晚八点一起看比赛", uname="观众 A"),
+    DanmakuEvent(room_id="demo", connection_id=1,
+                 text="这段配合太精彩了！" * 18 + " 😀 https://example.com/replay", uname="认真看比赛的观众"),
     DanmakuEvent(
         room_id="demo",
         connection_id=1,
@@ -268,10 +285,9 @@ for event in (
     demo_video._onDanmakuEvent(event)
 demo_video.danmakuModel.flush_pending()
 demo_browser = demo_video.ensureTextBrowser()
-demo_browser.resize(680, 620)
+demo_browser.resize(440, 650)
 demo_browser.show()
-for _ in range(3):
-    app.processEvents()
+QTest.qWait(240)
 demo_browser.grab().save(os.path.join(docs_dir, "screenshot-danmaku.png"))
 print("saved screenshot-danmaku.png")
 demo_browser.hide()
@@ -324,7 +340,6 @@ app.processEvents()
 card = None
 addroom = None
 settings = None
-global_danmu_panel = None
 mainWindow = None
 gc.collect()
 QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)

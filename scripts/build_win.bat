@@ -20,8 +20,8 @@ rem MPV_RUNTIME_DIR 仅用于可选携带 d3dcompiler_43.dll，不再打包整�
 
 set "APP_VERSION=%APP_VERSION%"
 if "%APP_VERSION%"=="" (
-    rem 自动从 app_version.py 读取版本号（打包环境必有 python）
-    for /f "delims=" %%V in ('python -c "import app_version; print(app_version.VERSION)" 2^>nul') do set "APP_VERSION=%%V"
+    rem 自动从项目版本模块读取版本号（打包环境必有 python）
+    for /f "delims=" %%V in ('python -c "from app.core.app_version import VERSION; print(VERSION)" 2^>nul') do set "APP_VERSION=%%V"
 )
 if "%APP_VERSION%"=="" set "APP_VERSION=3.52"
 
@@ -42,9 +42,6 @@ if not exist "%MPV_DLL%" (
     exit /b 1
 )
 
-if exist "%DIST_DIR%" rmdir /S /Q "%DIST_DIR%"
-if exist "%BUILD_DIR%" rmdir /S /Q "%BUILD_DIR%"
-if exist "%ARCHIVE_PATH%" del /F /Q "%ARCHIVE_PATH%"
 if not exist "%RELEASE_DIR%" mkdir "%RELEASE_DIR%"
 
 echo [INFO] Building DDMonitor %APP_VERSION% for Windows %TARGET_ARCH%...
@@ -56,12 +53,12 @@ if not exist "%DIST_DIR%" (
     exit /b 1
 )
 
-if not exist "%DIST_DIR%\logs" mkdir "%DIST_DIR%\logs"
-if exist "%ROOT_DIR%resources" xcopy "%ROOT_DIR%resources" "%DIST_DIR%\resources\" /E /I /Y >nul
-if exist "%DIST_DIR%\resources\config.json" del /F /Q "%DIST_DIR%\resources\config.json"
-if exist "%DIST_DIR%\resources\config_*.json" del /F /Q "%DIST_DIR%\resources\config_*.json"
-if exist "%DIST_DIR%\resources\splash.psd" del /F /Q "%DIST_DIR%\resources\splash.psd"
-if exist "%DIST_DIR%\resources\entitlements.plist" del /F /Q "%DIST_DIR%\resources\entitlements.plist"
+if not exist "%DIST_DIR%\resources" mkdir "%DIST_DIR%\resources"
+copy /Y "%ROOT_DIR%resources\splash.jpg" "%DIST_DIR%\resources\splash.jpg" >nul
+copy /Y "%ROOT_DIR%resources\vtb.csv" "%DIST_DIR%\resources\vtb.csv" >nul
+if exist "%ROOT_DIR%LICENSE" copy /Y "%ROOT_DIR%LICENSE" "%DIST_DIR%\LICENSE" >nul
+if exist "%ROOT_DIR%docs\third-party-licenses.md" copy /Y "%ROOT_DIR%docs\third-party-licenses.md" "%DIST_DIR%\THIRD-PARTY-LICENSES.md" >nul
+xcopy "%ROOT_DIR%docs\licenses" "%DIST_DIR%\licenses\" /E /I /Y >nul
 copy /Y "%MPV_DLL%" "%DIST_DIR%\libmpv-2.dll" >nul
 
 rem libmpv 嵌入只需要 DLL 本体；d3dcompiler_43.dll 可选（mpv gpu 输出需要），

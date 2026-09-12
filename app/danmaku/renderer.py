@@ -3,7 +3,8 @@
 
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from hashlib import sha1
+import logging
+import threading
 import time
 import weakref
 
@@ -24,11 +25,12 @@ class DanmakuStyle:
     display_ratio: float = 0.55
     shadow_enabled: bool = False
     shadow_strength: int = 35
+    device_pixel_ratio: float = 1.0
 
 
 @dataclass
 class CachedSprite:
-    key: str
+    key: tuple
     image: QImage
     width: int
     height: int
@@ -93,26 +95,28 @@ def _sprite_pool():
 
 
 class _SpriteRenderTask(QRunnable):
-    def __init__(self, cache, key, text, color, style):
+    def __init__(self, cache, key, text, color, style, generation, cancelled):
         super().__init__()
         self._cache_ref = weakref.ref(cache)
         self._key = key
         self._text = text
         self._color = color
         self._style = style
+        self._generation = generation
+        self._cancelled = cancelled
 
     def run(self):
-        sprite = DanmakuImageCache._render_sprite(
-            self._key,
-            self._text,
-            self._color,
-            self._style,
-        )
+        sprite = None
+        try:
+            if not self._cancelled.is_set():
+                sprite = DanmakuImageCache._render_sprite(self._key, self._text, self._color, self._style)
+        except Exception:
+            logging.exception("弹幕文字绘制失败")
         cache = self._cache_ref()
         if cache is None:
             return
         try:
-            cache._sprite_rendered.emit(self._key, sprite)
+            cache._sprite_rendered.emit(self._key, self._generation, sprite)
         except RuntimeError:
             return
 
@@ -120,15 +124,23 @@ class _SpriteRenderTask(QRunnable):
 class DanmakuImageCache(QObject):
     """LRU sprite cache with bounded asynchronous miss rendering."""
 
-    _sprite_rendered = Signal(str, object)
+    _sprite_rendered = Signal(object, int, object)
 
-    def __init__(self, max_items=128, max_pending=256, parent=None):
+    def __init__(self, max_items=128, max_pending=256, parent=None, *, max_bytes=16 * 1024 * 1024):
         super().__init__(parent)
         self._cache = OrderedDict()
         self._pending = {}
         self._pending_count = 0
         self._max_items = max(32, int(max_items))
         self._max_pending = max(1, int(max_pending))
+        self._max_bytes = max(1, int(max_bytes))
+        self._cache_bytes = 0
+        self._generation = 0
+        self._cancelled = threading.Event()
+        self._jobs = set()
+        self._hits = 0
+        self._misses = 0
+        self._dropped_requests = 0
         self._sprite_rendered.connect(self._on_sprite_rendered)
 
     def _cached_sprite(self, key):
@@ -138,10 +150,17 @@ class DanmakuImageCache(QObject):
         return sprite
 
     def _store_sprite(self, sprite):
+        previous = self._cache.pop(sprite.key, None)
+        if previous is not None:
+            self._cache_bytes -= previous.image.sizeInBytes()
+        size = sprite.image.sizeInBytes()
+        if size > self._max_bytes:
+            return
         self._cache[sprite.key] = sprite
-        self._cache.move_to_end(sprite.key)
-        while len(self._cache) > self._max_items:
-            self._cache.popitem(last=False)
+        self._cache_bytes += size
+        while len(self._cache) > self._max_items or self._cache_bytes > self._max_bytes:
+            _, removed = self._cache.popitem(last=False)
+            self._cache_bytes -= removed.image.sizeInBytes()
 
     def get_or_create(self, text, color, style: DanmakuStyle):
         """Synchronously fetch a sprite for tests and explicit pre-warming."""
@@ -158,15 +177,24 @@ class DanmakuImageCache(QObject):
         key = self._build_key(text, color, style)
         sprite = self._cached_sprite(key)
         if sprite is not None:
+            self._hits += 1
             return sprite
+        self._misses += 1
         if self._pending_count >= self._max_pending:
+            self._dropped_requests += 1
             return None
 
         callbacks = self._pending.get(key)
         if callbacks is None:
+            # Include cancelled jobs until their completion signal arrives, so
+            # repeatedly changing size/room cannot flood the shared pool.
+            if len(self._jobs) >= self._max_pending:
+                self._dropped_requests += 1
+                return None
             callbacks = []
             self._pending[key] = callbacks
-            _sprite_pool().start(_SpriteRenderTask(self, key, text, color, style))
+            self._jobs.add((self._generation, key))
+            _sprite_pool().start(_SpriteRenderTask(self, key, text, color, style, self._generation, self._cancelled))
         callbacks.append(callback)
         self._pending_count += 1
         return None
@@ -175,12 +203,51 @@ class DanmakuImageCache(QObject):
     def pending_count(self):
         return self._pending_count
 
+    @property
+    def max_pending(self):
+        return self._max_pending
+
+    @property
+    def cache_size(self):
+        return len(self._cache)
+
+    @property
+    def cache_bytes(self):
+        return self._cache_bytes
+
+    @property
+    def inflight_count(self):
+        return len(self._jobs)
+
+    @property
+    def cache_hits(self):
+        return self._hits
+
+    @property
+    def cache_misses(self):
+        return self._misses
+
+    @property
+    def cache_hit_rate(self):
+        total = self._hits + self._misses
+        return 1.0 if total <= 0 else self._hits / total
+
+    @property
+    def dropped_requests(self):
+        return self._dropped_requests
+
     def cancel_pending(self):
+        self._cancelled.set()
+        self._cancelled = threading.Event()
+        self._generation += 1
         self._pending.clear()
         self._pending_count = 0
 
-    @Slot(str, object)
-    def _on_sprite_rendered(self, key, sprite):
+    @Slot(object, int, object)
+    def _on_sprite_rendered(self, key, generation, sprite):
+        self._jobs.discard((generation, key))
+        if generation != self._generation:
+            return
         callbacks = self._pending.pop(key, None)
         if callbacks is None:
             return
@@ -193,36 +260,36 @@ class DanmakuImageCache(QObject):
 
     @staticmethod
     def _build_key(text, color, style: DanmakuStyle):
-        raw = "|".join(
-            [
-                text,
-                color,
-                style.font_family,
-                str(style.font_size),
-                str(style.bold),
-                str(style.stroke_width),
-                style.stroke_color,
-                str(style.shadow_enabled),
-                str(style.shadow_strength),
-            ]
+        return (
+            text, color, style.font_family, style.font_size, style.bold,
+            style.stroke_width, style.stroke_color, style.shadow_enabled, style.shadow_strength,
+            style.device_pixel_ratio,
         )
-        return sha1(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _render_sprite(key, text, color, style: DanmakuStyle):
-        font = QFont(style.font_family, style.font_size)
-        font.setBold(style.bold)
+        font = QFont(style.font_family)
+        # The renderer and lane allocator use logical pixels, just like the
+        # Fluent UI fonts. Point sizes would inflate text again at 96+ DPI.
+        font.setPixelSize(style.font_size)
+        # 600 比 Qt 默认的 700 粗体更接近视频弹幕的清晰字重，描边负责
+        # 提升复杂画面上的可读性，避免填充笔画糊成一团。
+        font.setWeight(QFont.Weight.DemiBold if style.bold else QFont.Weight.Normal)
+        font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
 
         path = QPainterPath()
         path.addText(0, 0, font, text)
         bounds = path.boundingRect()
         metrics = QFontMetrics(font)
         shadow_offset = max(0.0, style.shadow_strength / 20.0) if style.shadow_enabled else 0.0
-        padding = int(style.stroke_width * 4 + 8 + shadow_offset * 2)
-        width = max(1, int(bounds.width()) + padding * 2)
-        height = max(1, int(bounds.height()) + padding * 2 + shadow_offset)
+        padding = int(style.stroke_width * 2 + 6 + shadow_offset * 2 + 0.999)
+        logical_width = max(1, int(bounds.width() + padding * 2 + 0.999))
+        logical_height = max(1, int(bounds.height() + padding * 2 + shadow_offset + 0.999))
+        dpr = min(max(float(style.device_pixel_ratio), 1.0), 4.0)
+        width = max(1, int(logical_width * dpr + 0.999))
+        height = max(1, int(logical_height * dpr + 0.999))
         layout_height = min(
-            height,
+            logical_height,
             max(
                 metrics.height() + int(round(style.stroke_width * 2 + shadow_offset * 0.5)),
                 int(round(style.font_size * 1.05)),
@@ -230,11 +297,13 @@ class DanmakuImageCache(QObject):
         )
 
         image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(dpr)
         image.fill(Qt.transparent)
 
         painter = QPainter(image)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.TextAntialiasing)
+        # QPainter already applies the QImage devicePixelRatio transform.
         painter.translate(padding - bounds.left(), padding - bounds.top())
         if style.shadow_enabled and style.shadow_strength > 0:
             shadow_alpha = min(180, 30 + int(style.shadow_strength * 1.2))
@@ -249,8 +318,8 @@ class DanmakuImageCache(QObject):
         return CachedSprite(
             key=key,
             image=image,
-            width=image.width(),
-            height=image.height(),
+            width=logical_width,
+            height=logical_height,
             layout_height=layout_height,
         )
 
@@ -279,6 +348,10 @@ class DanmakuRenderer:
         self._layout_filters = []
         self._top_enabled = True
         self._bottom_enabled = True
+        self._rendered_events = 0
+        self._filtered_events = 0
+        self._degraded_until = 0.0
+        self._admission_counter = 0
 
     def initialize_gl(self):
         return
@@ -321,6 +394,21 @@ class DanmakuRenderer:
         """返回当前活跃弹幕数量（用于密度显示）"""
         return len(self._active)
 
+    def metrics(self):
+        from app.danmaku.runtime import DanmakuRuntimeMetrics
+
+        return DanmakuRuntimeMetrics(
+            active_sprites=len(self._active),
+            pending_sprites=self._image_cache.pending_count,
+            cache_size=self._image_cache.cache_size,
+            cache_hits=self._image_cache.cache_hits,
+            cache_misses=self._image_cache.cache_misses,
+            cache_dropped=self._image_cache.dropped_requests,
+            rendered_events=self._rendered_events,
+            filtered_events=self._filtered_events,
+            degraded=time.monotonic() < self._degraded_until,
+        )
+
     def _request_update(self):
         if self._update_callback is not None:
             self._update_callback()
@@ -353,6 +441,13 @@ class DanmakuRenderer:
     def setFontFamily(self, family):
         family = str(family).strip() or self._style.font_family
         self._update_style(font_family=family, reset=True)
+
+    def setDevicePixelRatio(self, dpr):
+        """设置精灵生成的设备像素比；布局尺寸始终使用逻辑像素。"""
+        dpr = min(max(float(dpr), 1.0), 4.0)
+        if abs(dpr - self._style.device_pixel_ratio) < 0.001:
+            return
+        self._update_style(device_pixel_ratio=dpr, reset=True)
 
     def setFontSize(self, size):
         size = max(20, int(size))
@@ -391,6 +486,9 @@ class DanmakuRenderer:
         self._roll_layout.setSpeedFactor(factor)
 
     def setDenseLevel(self, level):
+        level = max(0, min(int(level), 2))
+        if self._roll_layout._dense_level == level:
+            return
         self._roll_layout.setDenseLevel(level)
         self.reset()
 
@@ -453,12 +551,15 @@ class DanmakuRenderer:
 
     def addDanmaku(self, text, color="#FFFFFF", kind="scroll", uname=""):
         if not self._enabled or self._viewport_width <= 0 or self._viewport_height <= 0:
+            self._filtered_events += 1
             return
 
         normalized_kind = self._normalize_kind(kind)
         if normalized_kind == self.TOP_KIND and not self._top_enabled:
+            self._filtered_events += 1
             return
         if normalized_kind == self.BOTTOM_KIND and not self._bottom_enabled:
+            self._filtered_events += 1
             return
         if (
             normalized_kind in {self.TOP_KIND, self.BOTTOM_KIND}
@@ -469,13 +570,27 @@ class DanmakuRenderer:
         overlay_text = str(text).strip()
         if len(overlay_text) > 200:
             overlay_text = overlay_text[:197] + "..."
+        now = time.monotonic()
+        self._admission_counter += 1
+        pending_count = int(getattr(self._image_cache, "pending_count", 0))
+        max_pending = int(getattr(self._image_cache, "max_pending", 256))
+        if pending_count >= max_pending:
+            self._degraded_until = max(self._degraded_until, now + 3.0)
+            self._filtered_events += 1
+            return
+        if now < self._degraded_until and len(self._active) >= 24 and self._admission_counter % 2:
+            self._filtered_events += 1
+            return
+
         item = DanmakuItemData(
             text=overlay_text,
             color=str(color),
             kind=normalized_kind,
             uname=str(uname),
+            created_at=now,
         )
         if self._run_data_filters(item).filtered:
+            self._filtered_events += 1
             return
 
         generation = self._render_generation
@@ -499,16 +614,10 @@ class DanmakuRenderer:
 
     def _place_item(self, item, sprite):
         normalized_kind = item.kind
+        self._purge(item.created_at)
         if normalized_kind == self.ROLL_KIND:
-            placement = self._roll_layout.allocate(
-                item.created_at, sprite.width, sprite.layout_height, self._roll_duration
-            )
-            if placement is None:
-                return
-            expire_time = item.created_at + float(placement.duration)
-            start_x = float(placement.start_x)
-            speed = float(placement.speed)
-            y = float(placement.y)
+            layout = self._roll_layout
+            duration = self._roll_duration
         else:
             if normalized_kind == self.TOP_KIND and not self._top_enabled:
                 return
@@ -517,15 +626,38 @@ class DanmakuRenderer:
             if self._active_count_by_kind(normalized_kind) >= self._MAX_FIXED_PER_KIND:
                 return
             layout = self._top_layout if normalized_kind == self.TOP_KIND else self._bottom_layout
-            placement = layout.allocate(item.created_at, sprite.width, sprite.layout_height, self._FIXED_DURATION)
+            duration = self._FIXED_DURATION
+
+        # Each allocator protects its own tracks. Reserve crossed tracks as
+        # well, so a fixed caption cannot sit on top of a moving line. These
+        # reservations expire naturally with the allocator's normal lifetime.
+        for _ in range(min(64, self._viewport_height // max(1, sprite.layout_height) + 1)):
+            placement = layout.allocate(item.created_at, sprite.width, sprite.layout_height, duration)
             if placement is None:
                 return
+            if not any(
+                bullet.kind != normalized_kind
+                and placement.y < bullet.y + bullet.height + 2
+                and placement.y + sprite.layout_height + 2 > bullet.y
+                for bullet in self._active
+            ):
+                break
+        else:
+            return
+
+        if normalized_kind == self.ROLL_KIND:
+            expire_time = item.created_at + float(placement.duration)
+            start_x = float(placement.start_x)
+            speed = float(placement.speed)
+            y = float(placement.y)
+        else:
             expire_time = item.created_at + float(placement.duration)
             start_x = float(placement.x)
             speed = 0.0
             y = float(placement.y)
 
         if self._run_layout_filters(item, placement).filtered:
+            self._filtered_events += 1
             return
 
         self._active.append(
@@ -541,6 +673,7 @@ class DanmakuRenderer:
                 expire_time=expire_time,
             )
         )
+        self._rendered_events += 1
         self._request_update()
 
     def stop(self):

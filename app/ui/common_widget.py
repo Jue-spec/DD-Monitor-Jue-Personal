@@ -5,51 +5,33 @@ import threading
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QSlider
+from qfluentwidgets_pro import Slider as FluentSlider
 
 from app.core import http_utils
 
 
-class Slider(QSlider):
-    """通用的滚动条
-
-    注意：自定义信号命名为 sliderValue，避免遮蔽 QSlider.value() 方法
-    （原先命名为 value 会导致 settingsDialog 中 slider.value() 调用失败）
-    """
+class Slider(FluentSlider):
+    """Fluent slider retaining the user-edit signal used by playback settings."""
 
     sliderValue = Signal(int)
 
     def __init__(self, value=100):
-        super(Slider, self).__init__()
-        self.setOrientation(Qt.Horizontal)
-        self.setFixedWidth(100)
+        super().__init__(Qt.Horizontal)
+        self.setRange(0, 100)
+        self.setMinimumWidth(140)
         self.setValue(value)
-        self.pressToken = False
+        self.clicked.connect(self.sliderValue)
+        self.sliderMoved.connect(self.sliderValue)
 
-    def mousePressEvent(self, event):
-        # self.updateValue(event.pos())
-        self.pressToken = True
+    def keyPressEvent(self, event):
+        previous = self.value()
+        super().keyPressEvent(event)
+        if self.value() != previous:
+            self.sliderValue.emit(self.value())
 
-    def mouseReleaseEvent(self, event):
-        self.pressToken = False
-
-    def mouseMoveEvent(self, event):
-        if self.pressToken:
-            self.updateValue(event.pos())
-
-    def wheelEvent(self, event):  # 把进度条的滚轮事件去了 用啥子滚轮
-        pass
-
-    def updateValue(self, QPoint):
-        # 按滑块实际宽度比例映射值
-        slider_width = max(self.width(), 1)
-        value = int(QPoint.x() / slider_width * self.maximum())
-        if value > self.maximum():
-            value = self.maximum()
-        elif value < 0:
-            value = 0
-        self.setValue(value)
-        self.sliderValue.emit(value)
+    def wheelEvent(self, event):
+        # Let the containing settings page scroll without editing the value.
+        event.ignore()
 
 
 # 图片下载并发信号量：卡片多时（32+ 卡片 × 头像/关键帧）若全部同时

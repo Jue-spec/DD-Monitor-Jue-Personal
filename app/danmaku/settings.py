@@ -17,15 +17,15 @@ class DanmakuSettings:
                 5=filters, 6=font_size, 7=enter_room, 8=rolling_enabled]
     """
 
-    enabled: bool = True
-    opacity: int = 50
-    horizontal_index: int = 1
-    vertical_index: int = 7
-    translate_mode: int = 0
-    translate_filters: str = "【 [ {"
-    font_size: int = 10
-    show_enter_room: int = 0
-    rolling_enabled: bool = True
+    enabled: bool = DEFAULT_DANMU_CONFIG[0]
+    opacity: int = DEFAULT_DANMU_CONFIG[1]
+    horizontal_index: int = DEFAULT_DANMU_CONFIG[2]
+    vertical_index: int = DEFAULT_DANMU_CONFIG[3]
+    translate_mode: int = DEFAULT_DANMU_CONFIG[4]
+    translate_filters: str = DEFAULT_DANMU_CONFIG[5]
+    font_size: int = DEFAULT_DANMU_CONFIG[6]
+    show_enter_room: int = DEFAULT_DANMU_CONFIG[7]
+    rolling_enabled: bool = DEFAULT_DANMU_CONFIG[8]
 
     def to_config_list(self):
         """导出为兼容旧 config.json 的列表格式"""

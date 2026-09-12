@@ -9,11 +9,10 @@ from app.ui.title_bar import FluentDialog
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QGridLayout,
-    QLabel,
-    QTableWidget,
     QTableWidgetItem,
 )
 from PySide6.QtCore import Qt, QThread, Signal
+from qfluentwidgets_pro import BodyLabel, ImageLabel, TableWidget
 from app.ui.common_widget import DownloadImage  # 公共图片下载线程
 
 
@@ -58,15 +57,15 @@ class pay(FluentDialog):
 \n所有功能全部永久免费给广大DD使用\n\
 \n有独立经济来源的老板们如觉得监控室好用的话，不妨小小支持亿下\n\
 \n一元也是对我继续更新监控室的莫大鼓励。十分感谢！\n"
-        label = QLabel(txt)
+        label = BodyLabel(txt)
         label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         label.setAlignment(Qt.AlignCenter)
         layout.addWidget(label, 0, 0, 1, 2)
 
-        self.QR = QLabel()
+        self.QR = ImageLabel()
         layout.addWidget(self.QR, 1, 0, 1, 1)
 
-        self.bossTable = QTableWidget()
+        self.bossTable = TableWidget()
         self.bossTable.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.bossTable.setRowCount(3)
         self.bossTable.setColumnCount(2)
@@ -87,7 +86,7 @@ class pay(FluentDialog):
         self.thankToBoss.start()  # 启动获取感谢名单（此前被注释，名单永远停在"正在获取..."）
 
     def updateQR(self, img):
-        self.QR.setPixmap(img)
+        self.QR.setImage(img.scaled(230, 230, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def updateBossList(self, bossList):
         self.bossTable.clear()

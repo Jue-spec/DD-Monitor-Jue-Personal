@@ -4,6 +4,7 @@
 """
 
 import time
+import threading
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -23,14 +24,36 @@ def _create_session() -> requests.Session:
     s = requests.Session()
     s.headers.update(DEFAULT_HEADERS)
     # 连接池配置：最大 20 连接，每个 host 最多 10 连接
-    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=10, max_retries=2)
+    # Retries are owned by get()/post(); adapter retries would duplicate them.
+    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=10, max_retries=0)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     return s
 
 
-# 全局共享 Session 实例
-session = _create_session()
+_thread_sessions = threading.local()
+
+
+def _get_session() -> requests.Session:
+    """Return a session owned by the calling thread.
+
+    requests.Session is not intended to be mutated or used concurrently by
+    worker threads. Keeping one pool per thread still reuses connections while
+    avoiding cross-worker cookie/header races.
+    """
+    current = getattr(_thread_sessions, "session", None)
+    if current is None:
+        current = _create_session()
+        _thread_sessions.session = current
+    return current
+
+
+def close_session() -> None:
+    """Close the calling thread's HTTP pool and discard it."""
+    current = getattr(_thread_sessions, "session", None)
+    if current is not None:
+        current.close()
+        _thread_sessions.session = None
 
 
 def get(url, **kwargs) -> requests.Response:
@@ -53,7 +76,7 @@ def get(url, **kwargs) -> requests.Response:
     last_error = None
     for attempt in range(retries + 1):
         try:
-            return session.get(url, **kwargs)
+            return _get_session().get(url, **kwargs)
         except requests.RequestException as e:
             last_error = e
             if attempt >= retries:
@@ -69,4 +92,4 @@ def get(url, **kwargs) -> requests.Response:
 def post(url, **kwargs) -> requests.Response:
     """带默认超时的 POST 请求"""
     kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-    return session.post(url, **kwargs)
+    return _get_session().post(url, **kwargs)

@@ -59,6 +59,9 @@ DEFAULT_CONFIG = {
     "checkUpdate": True,
     "theme": "dark",
     "accent": "blue",
+    "dockLayoutVersion": 2,
+    "danmuPanelLayoutVersion": 2,
+    "danmakuRecordEnabled": False,
     "popupGeometry": "",
     "sessionData": "",
     "loginUserInfo": {},
@@ -115,6 +118,8 @@ class ConfigManager(QObject):
     def _migrate(self):
         """兼容旧版本配置格式"""
         cfg = self.config
+        if "dockLayoutVersion" not in cfg:
+            cfg["dockLayoutVersion"] = 0
 
         # 列表扩容到 MAX_WINDOWS（非 list 的异常数据一律重置为默认，防止 import_from 崩溃）
         for key in ["player", "volume", "danmu", "muted", "quality", "audioChannel", "translator"]:
@@ -139,6 +144,7 @@ class ConfigManager(QObject):
             del cfg["roomid"]["0"]
 
         # 弹幕配置迁移（逐项兜底：元素非 list/bool 时重置为默认）
+        migrate_danmu_panel = int(cfg.get("danmuPanelLayoutVersion", 0) or 0) < 2
         for index, text_setting in enumerate(cfg.get("danmu", [])):
             if isinstance(text_setting, bool):
                 cfg["danmu"][index] = [text_setting, 20, 1, 7, 0, "【 [ {", 10, 0, text_setting]
@@ -165,6 +171,9 @@ class ConfigManager(QObject):
                 text_setting[6] = max(0, min(_safe_int(text_setting[6], 10), 20))
                 text_setting[7] = max(0, min(_safe_int(text_setting[7], 0), 3))
                 text_setting[8] = bool(text_setting[8])
+                if migrate_danmu_panel and text_setting[1:4] == [50, 1, 7]:
+                    text_setting[1:4] = [82, 3, 6]
+        cfg["danmuPanelLayoutVersion"] = 2
 
         # 滚动弹幕默认值
         if "rollingDanmu" not in cfg or not isinstance(cfg.get("rollingDanmu"), dict):

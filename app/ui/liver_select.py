@@ -3,22 +3,17 @@ DD监控室主界面上方的控制条里的ScrollArea里面的卡片模块
 包含主播开播/下播检测和刷新展示 置顶排序 录制管理等功能
 """
 
-import json
 import logging
 import os
 import re
-import threading
 import time
-from bilibili_api import live_area, user, sync
-from app.core.bili_credential import build_credential, normalize_credential_data
+from app.core.bili_credential import normalize_credential_data
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QFileDialog,
     QGridLayout,
-    QHBoxLayout,
     QTableWidgetItem,
-    QVBoxLayout,
     QToolTip,
     QWidget,
 )
@@ -27,16 +22,17 @@ from PySide6.QtGui import (
     QDesktopServices,
     QDrag,
     QFont,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
 )
-from PySide6.QtCore import QBuffer, QIODevice, QMimeData, QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QMimeData, QRectF, Qt, QTimer, QUrl, Signal
 from app.core import http_utils
 from app.ui.common_widget import DownloadImage  # 公共图片下载线程
+from app.ui.drag_payload import set_room_payload
 from qfluentwidgets_pro import (
-    BodyLabel,
     CaptionLabel,
     CardWidget,
     FlowLayout,
@@ -52,6 +48,10 @@ from qfluentwidgets_pro import (
 )
 from app.ui.title_bar import FluentWindow
 from app.ui.uikit_bridge import current_color, info as uikit_info, theme_changed
+from app.core.room_ids import parse_room_ids, merge_room_id
+from app.media.recording import RecordThread
+from app.services.discovery import GetHotLiver, GetFollows, DownloadVTBList
+from app.services.rooms import CollectLiverInfo
 
 
 header = http_utils.DEFAULT_HEADERS
@@ -60,73 +60,13 @@ header = http_utils.DEFAULT_HEADERS
 QToolTip.setFont(QFont("微软雅黑", 16, QFont.Bold))
 
 
-def _chunked(items, size):
-    for index in range(0, len(items), size):
-        yield items[index : index + size]
 
 
 _ROOM_SEPARATOR_RE = re.compile(r"[\s,，;；]+")
 
 
-def parse_room_ids(text):
-    """解析、去重房号并保留输入顺序。"""
-    room_ids = []
-    seen = set()
-    for token in _ROOM_SEPARATOR_RE.split(str(text or "").strip()):
-        if token.isascii() and token.isdecimal() and token not in seen:
-            room_ids.append(token)
-            seen.add(token)
-    return room_ids
 
 
-def merge_room_id(text, room_id):
-    """向输入文本追加完整房号，避免使用子串判断造成误判。"""
-    room_ids = parse_room_ids(text)
-    room_id = str(room_id or "").strip()
-    if room_id.isascii() and room_id.isdecimal() and room_id not in room_ids:
-        room_ids.append(room_id)
-    return " ".join(room_ids)
-
-
-class CircleImage(QWidget):
-    """抗锯齿圆形头像。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(30, 30)
-        self.circle_image = QPixmap()
-
-    def set_image(self, image):
-        self.circle_image = QPixmap(image)
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        circle_rect = self.rect().adjusted(1, 1, -1, -1)
-        if self.circle_image.isNull():
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(current_color("bg.muted")))
-            painter.drawEllipse(circle_rect)
-            FluentIcon.PEOPLE.render(
-                painter,
-                QRectF(8, 8, 14, 14),
-                fill=current_color("text.tertiary"),
-            )
-            return
-        clip = QPainterPath()
-        clip.addEllipse(circle_rect)
-        painter.setClipPath(clip)
-        pixmap = self.circle_image.scaled(
-            self.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
-        )
-        x = (self.width() - pixmap.width()) // 2
-        y = (self.height() - pixmap.height()) // 2
-        painter.drawPixmap(x, y, pixmap)
-        painter.setClipping(False)
-        painter.setPen(QPen(QColor(current_color("border.strong")), 1))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawEllipse(circle_rect)
 
 
 def _category_button(name, selected=False):
@@ -137,91 +77,6 @@ def _category_button(name, selected=False):
     return button
 
 
-class RecordThread(QThread):
-    """获取直播推流并录制
-
-    使用 bilibili_api.live.LiveRoom 获取流地址后下载到本地文件。
-    """
-
-    downloadTimer = Signal(str)
-    downloadError = Signal(str)
-
-    def __init__(self, roomID):
-        super(RecordThread, self).__init__()
-        import threading
-
-        self._lock = threading.Lock()
-        self.roomID = roomID
-        self.recordToken = False
-        self.downloadToken = False
-        self.downloadTime = 0  # s
-        self.checkTimer = QTimer(self)
-        self.checkTimer.timeout.connect(self.checkDownlods)
-        self.reconnectCount = 0
-        self.credential = None
-        self.sessionData = ""
-
-    def setCredential(self, credential, sessionData=""):
-        self.credential = credential
-        self.sessionData = sessionData
-
-    def checkDownlods(self):
-        with self._lock:
-            if self.downloadToken:
-                self.downloadToken = False
-                if not self.downloadTime % 60:  # 每分钟刷新一次
-                    self.downloadTimer.emit("%dmin" % (self.downloadTime / 60))
-                self.downloadTime += 3
-            else:
-                self.reconnectCount += 1
-                if self.reconnectCount > 60:  # 60 x 3s = 180s重试 超时了就退出
-                    self.downloadError.emit(self.roomID)
-
-    def setSavePath(self, savePath):
-        self.savePath = savePath
-
-    def stopRecording(self):
-        """安全停止录制（线程安全）"""
-        with self._lock:
-            self.recordToken = False
-
-    def run(self):
-        self.reconnectCount = 0
-        try:
-            from bilibili_api import live, sync
-            from app.core.bili_credential import build_credential, normalize_credential_data
-
-            cred_data = normalize_credential_data(self.credential, sessdata=self.sessionData)
-            room = live.LiveRoom(int(self.roomID), credential=build_credential(cred_data, sessdata=self.sessionData))
-            play_info = sync(room.get_room_play_url(screen_resolution=live.ScreenResolution.ORIGINAL))
-            durl = play_info.get("durl", [])
-            if not durl:
-                raise RuntimeError("未获取到录制流地址")
-            url = durl[0]["url"]
-            download = http_utils.get(url, stream=True, headers=header)
-            with self._lock:
-                self.recordToken = True
-            self.downloadTime = 0
-            try:
-                self.cacheVideo = open(self.savePath, "wb")
-            except OSError:
-                # 保存路径不可写/目录不存在：录制静默失败会误导用户（状态显示"录制中"）
-                logging.exception("录制失败：无法写入保存路径 %s", self.savePath)
-                self.downloadError.emit(self.roomID)
-                return
-            try:
-                for chunk in download.iter_content(chunk_size=1024 * 1024):  # 1MB 分块，减少磁盘 IO 次数
-                    with self._lock:
-                        if not self.recordToken:
-                            break
-                    if chunk:
-                        with self._lock:
-                            self.downloadToken = True
-                        self.cacheVideo.write(chunk)
-            finally:
-                self.cacheVideo.close()
-        except Exception:
-            logging.exception("下载视频到缓存失败")
 
 
 class CoverLabel(CardWidget):
@@ -241,38 +96,17 @@ class CoverLabel(CardWidget):
         self.roomTitle = ""  # 这里才是真的存放房间名的地方
         self.recordState = 0  # 0 无录制任务  1 录制中  2 等待开播录制
         self.savePath = ""
-        self.setFixedSize(172, 124)
+        self.setFixedSize(160, 90)
         self.setObjectName("cover")
         self.setBorderRadius(8)
         self.setClickEnabled(True)
         self._coverPixmap = QPixmap()
+        self._profilePixmap = QPixmap()
+        self._dragStartPosition = None
         self.firstUpdateToken = True
-
-        # 封面与信息分层：上方 16:6.6 预览，下方头像/主播名/状态。
-        # 小卡片不再把三类文字叠在图片上，任何封面亮度下都保持可读。
-        self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(7, 7, 7, 7)
-        self.layout.setSpacing(5)
-        self.layout.addSpacing(66)
-        footer = QHBoxLayout()
-        footer.setContentsMargins(1, 0, 1, 0)
-        footer.setSpacing(7)
-        self.profile = CircleImage()
-        footer.addWidget(self.profile, 0, Qt.AlignVCenter)
-        details = QVBoxLayout()
-        details.setContentsMargins(0, 0, 0, 0)
-        details.setSpacing(1)
-        self.titleLabel = BodyLabel("检测中")
-        self.titleLabel.setFont(QFont("Microsoft YaHei UI", 9, QFont.DemiBold))
-        self.titleLabel.setMaximumWidth(116)
-        details.addWidget(self.titleLabel)
-        self.stateLabel = CaptionLabel("检测中")
-        self.stateLabel.setFont(QFont("Microsoft YaHei UI", 8, QFont.DemiBold))
-        self.stateLabel.setMaximumWidth(116)
-        details.addWidget(self.stateLabel, 0, Qt.AlignLeft)
-        footer.addLayout(details, 1)
-        self.layout.addLayout(footer)
         self.liveState = 0  # 0 未开播  1 直播中  2 投稿视频   -1 错误
+        self._titleText = "检测中"
+        self._stateText = "检测中"
         self._stateColorToken = "text.secondary"
         self._stateBackgroundToken = "bg.muted"
         self.downloadFace = DownloadImage(60, 60)
@@ -290,24 +124,16 @@ class CoverLabel(CardWidget):
         theme_changed().connect(self._applyTheme)
 
     def _setTitleText(self, text):
-        text = str(text or "未知主播")
-        self.titleLabel.setText(self.titleLabel.fontMetrics().elidedText(text, Qt.ElideRight, 116))
+        self._titleText = str(text or "未知主播")
+        self.update()
 
     def _setState(self, text, color_token, background_token):
-        self.stateLabel.setText(text)
+        self._stateText = str(text)
         self._stateColorToken = color_token
         self._stateBackgroundToken = background_token
-        self._applyTheme()
+        self.update()
 
     def _applyTheme(self, *args):
-        self.titleLabel.setStyleSheet(
-            f"color:{current_color('text.primary')};background:transparent;"
-        )
-        self.stateLabel.setStyleSheet(
-            f"color:{current_color(self._stateColorToken)};"
-            f"background-color:{current_color(self._stateBackgroundToken)};"
-            "border-radius:4px;padding:1px 5px;"
-        )
         self.update()
 
     def updateLabel(self, info):
@@ -355,34 +181,84 @@ class CoverLabel(CardWidget):
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        try:
+            self._paintCard(painter)
+        finally:
+            painter.end()
 
-        preview_rect = QRectF(7, 7, self.width() - 14, 66)
+    def _paintCard(self, painter):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+
+        preview_rect = QRectF(3, 3, self.width() - 6, self.height() - 6)
         preview_path = QPainterPath()
-        preview_path.addRoundedRect(preview_rect, 6, 6)
+        preview_path.addRoundedRect(preview_rect, 7, 7)
+        painter.save()
         painter.setClipPath(preview_path)
         painter.fillRect(preview_rect, QColor(current_color("bg.muted")))
         if not self._coverPixmap.isNull():
-            target_size = preview_rect.size().toSize()
             cover = self._coverPixmap.scaled(
-                target_size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+                preview_rect.size().toSize(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
             )
-            x = int(preview_rect.x() + (preview_rect.width() - cover.width()) / 2)
-            y = int(preview_rect.y() + (preview_rect.height() - cover.height()) / 2)
-            painter.drawPixmap(x, y, cover)
+            source_x = max(0, (cover.width() - int(preview_rect.width())) // 2)
+            source_y = max(0, (cover.height() - int(preview_rect.height())) // 2)
+            painter.drawPixmap(preview_rect.toRect(), cover, QRectF(
+                source_x, source_y, preview_rect.width(), preview_rect.height()
+            ).toRect())
         else:
-            icon_rect = QRectF(
-                preview_rect.center().x() - 10,
-                preview_rect.center().y() - 10,
-                20,
-                20,
-            )
             FluentIcon.VIDEO.render(
                 painter,
-                icon_rect,
+                QRectF(66, 23, 28, 28),
                 fill=current_color("text.tertiary"),
             )
-        painter.setClipping(False)
+        shade = QLinearGradient(0, 24, 0, self.height() - 3)
+        shade.setColorAt(0.0, QColor(0, 0, 0, 0))
+        shade.setColorAt(0.55, QColor(0, 0, 0, 72))
+        shade.setColorAt(1.0, QColor(0, 0, 0, 205))
+        painter.fillRect(preview_rect, shade)
+        painter.restore()
+
+        avatar_rect = QRectF(9, 56, 25, 25)
+        avatar_path = QPainterPath()
+        avatar_path.addEllipse(avatar_rect)
+        painter.save()
+        painter.setClipPath(avatar_path)
+        if self._profilePixmap.isNull():
+            painter.fillRect(avatar_rect, QColor(33, 37, 46, 220))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 215))
+            painter.drawEllipse(QRectF(16.5, 61, 10, 10))
+            painter.drawEllipse(QRectF(12, 71, 19, 13))
+        else:
+            avatar = self._profilePixmap.scaled(
+                avatar_rect.size().toSize(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+            )
+            painter.drawPixmap(avatar_rect.toRect(), avatar)
+        painter.restore()
+        painter.setPen(QPen(QColor(255, 255, 255, 190), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(avatar_rect)
+
+        title_font = QFont("Microsoft YaHei UI", 9, QFont.DemiBold)
+        painter.setFont(title_font)
+        painter.setPen(QColor("#FFFFFF"))
+        title = painter.fontMetrics().elidedText(self._titleText, Qt.ElideRight, 111)
+        painter.drawText(QRectF(40, 58, 111, 20), Qt.AlignLeft | Qt.AlignVCenter, title)
+
+        state_font = QFont("Microsoft YaHei UI", 8, QFont.DemiBold)
+        painter.setFont(state_font)
+        badge_width = max(42, painter.fontMetrics().horizontalAdvance(self._stateText) + 14)
+        badge_rect = QRectF(151 - badge_width, 8, badge_width, 20)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(current_color(self._stateBackgroundToken)))
+        painter.drawRoundedRect(badge_rect, 5, 5)
+        painter.setPen(QColor(current_color(self._stateColorToken)))
+        painter.drawText(badge_rect, Qt.AlignCenter, self._stateText)
+
+        if self.topToken:
+            # SVG attributes go through QDomElement.setAttribute; QColor is not
+            # a supported XML attribute value in the Pro fork.
+            FluentIcon.PIN.render(painter, QRectF(9, 9, 16, 16), fill="#FFFFFF")
 
         border_color = current_color("border")
         border_width = 1
@@ -419,12 +295,15 @@ class CoverLabel(CardWidget):
 
     def recordError(self, roomID):
         self.recordThread.checkTimer.stop()
+        self.recordThread.stopRecording()
+        self.recordState = 0
         self.refreshStateLabel()
         uikit_info(self, "录制中止", "%s %s 录制结束 请检查网络或主播是否掉线" % (self.title, roomID), level="error")
 
     def updateProfile(self, img):
         if not img.isNull():
-            self.profile.set_image(img)
+            self._profilePixmap = QPixmap.fromImage(img)
+            self.update()
 
     def updateKeyFrame(self, img):
         if not img.isNull():
@@ -440,17 +319,12 @@ class CoverLabel(CardWidget):
         html = '<img src="data:image/png;base64,{}">'.format(image)
         self.setToolTip('<div style="text-align:center">%s</div><br>%s<br/>' % (self.roomTitle.strip(), html))
 
-    def dragEnterEvent(self, QDragEnterEvent):
-        QDragEnterEvent.acceptProposedAction()
-
-    def mousePressEvent(self, QMouseEvent):  # 设置drag事件 发送拖动封面的房间号
-        if QMouseEvent.button() == Qt.LeftButton:
-            drag = QDrag(self)
-            mimeData = QMimeData()
-            mimeData.setText("roomID:%s" % self.roomID)
-            drag.setMimeData(mimeData)
-            drag.exec()
-        elif QMouseEvent.button() == Qt.RightButton:
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragStartPosition = event.position().toPoint()
+            super().mousePressEvent(event)
+            return
+        if event.button() == Qt.RightButton:
             # RoundMenu.exec 是非阻塞的（只显示菜单立即返回），不能用
             # exec 返回值判断选择；菜单项通过 triggered 信号处理
             menu = RoundMenu()
@@ -473,7 +347,31 @@ class CoverLabel(CardWidget):
             menu.addSeparator()  # 添加分割线，防止误操作
             delete = menu.addAction("删除")
             delete.triggered.connect(self._deleteSelf)
-            menu.exec(self.mapToGlobal(QMouseEvent.position().toPoint()))
+            menu.exec(self.mapToGlobal(event.position().toPoint()))
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if not (event.buttons() & Qt.LeftButton) or self._dragStartPosition is None:
+            super().mouseMoveEvent(event)
+            return
+        distance = (event.position().toPoint() - self._dragStartPosition).manhattanLength()
+        if distance < QApplication.startDragDistance():
+            super().mouseMoveEvent(event)
+            return
+        drag = QDrag(self)
+        mime_data = QMimeData()
+        set_room_payload(mime_data, self.roomID)
+        drag.setMimeData(mime_data)
+        preview = self.grab()
+        drag.setPixmap(preview)
+        drag.setHotSpot(event.position().toPoint())
+        self._dragStartPosition = None
+        drag.exec(Qt.CopyAction)
+
+    def mouseReleaseEvent(self, event):
+        self._dragStartPosition = None
+        super().mouseReleaseEvent(event)
 
     def _recordActionText(self):
         """录制菜单项的文案（按当前录制/直播状态）"""
@@ -533,291 +431,10 @@ class CoverLabel(CardWidget):
             self.refreshStateLabel()
 
 
-class GetHotLiver(QThread):
-    """获取热门直播列表"""
-
-    roomInfoSummary = Signal(list)
-    areaLoaded = Signal(int, list)
-
-    def __init__(self):
-        super(GetHotLiver, self).__init__()
-        self.credential = {}
-        self._prefer_bili_api = True
-        self._bili_api_disabled_logged = False
-
-    def setCredential(self, credential):
-        self.credential = normalize_credential_data(credential)
-
-    def _fetch_area_page(self, area, page):
-        fallback_requests = [
-            (
-                "https://api.live.bilibili.com/room/v3/area/getRoomList",
-                {
-                    "platform": "web",
-                    "parent_area_id": area,
-                    "area_id": 0,
-                    "page": page,
-                    "sort_type": "online",
-                },
-            ),
-            (
-                "https://api.live.bilibili.com/room/v1/Area/getListByAreaID",
-                {
-                    "areaId": area,
-                    "page": page,
-                    "sort": "online",
-                },
-            ),
-        ]
-        if self._prefer_bili_api:
-            try:
-                return sync(
-                    live_area.get_list_by_area(
-                        area,
-                        page=page,
-                        order="online",
-                        credential=build_credential(self.credential),
-                    )
-                )
-            except Exception as e:
-                message = str(e)
-                if "-352" in message or "fetch_live_area_data" in message:
-                    self._prefer_bili_api = False
-                    if not self._bili_api_disabled_logged:
-                        logging.warning("热门列表切换到 HTTP fallback（bilibili-api 触发 -352 或分区数据缺失）")
-                        self._bili_api_disabled_logged = True
-                else:
-                    logging.warning(f"热门列表 area={area} page={page} bilibili-api 查询失败: {e}")
-
-        for api_url, params in fallback_requests:
-            try:
-                response = http_utils.get(api_url, params=params, headers=header)
-                payload = response.json()
-                if payload.get("code") != 0:
-                    logging.warning(
-                        f"热门列表 area={area} page={page} fallback 失败: {api_url} "
-                        f"code={payload.get('code')} message={payload.get('message')}"
-                    )
-                    continue
-
-                data = payload.get("data")
-                if isinstance(data, dict):
-                    return data
-                if isinstance(data, list):
-                    return {"list": data}
-            except Exception as fallback_error:
-                logging.warning(f"热门列表 area={area} page={page} fallback 异常: {api_url}, err={fallback_error}")
-                continue
-
-        return {"list": []}
-
-    def run(self):
-        roomInfoSummary = []
-        try:
-            try:
-                sync(live_area.fetch_live_area_data())
-            except Exception:
-                logging.exception("热门分区数据预加载失败，继续使用旧缓存")
-            for page_index, area in enumerate([9, 2, 3, 6, 1]):
-                if self.isInterruptionRequested():
-                    return
-                pageSummary = []
-                for page in range(1, 6):
-                    if self.isInterruptionRequested():
-                        return
-                    data = self._fetch_area_page(area, page)
-                    room_list = (data or {}).get("list", [])
-                    if not room_list:
-                        break
-                    for info in room_list:
-                        pageSummary.append(
-                            [
-                                info.get("uname", ""),
-                                info.get("title", ""),
-                                str(info.get("roomid", "")),
-                            ]
-                        )
-                    if self.isInterruptionRequested():
-                        return
-                    self.areaLoaded.emit(page_index, list(pageSummary))
-                    self.msleep(100)
-                roomInfoSummary.append(pageSummary)
-        except Exception:
-            logging.exception("热门列表加载失败")
-        if not self.isInterruptionRequested():
-            self.roomInfoSummary.emit(roomInfoSummary)
 
 
-class GetFollows(QThread):
-    """获取关注列表
-    需要 cookie (SESSDATA) 才能正常工作
-    """
-
-    roomInfoSummary = Signal(list)
-    roomInfoChunk = Signal(list)
-
-    def __init__(self):
-        super(GetFollows, self).__init__()
-        self.uid = None
-        self.sessionData = ""
-        self.credential = {}
-
-    def setUID(self, uid):
-        self.uid = uid
-
-    def setSessionData(self, sessionData):
-        self.sessionData = sessionData if sessionData else ""
-
-    def setCredential(self, credential):
-        self.credential = normalize_credential_data(credential, sessdata=self.sessionData)
-
-    @staticmethod
-    def _extract_follow_ids(follow_list):
-        followsIDs = set()
-        for info in follow_list:
-            if isinstance(info, int):
-                followsIDs.add(info)
-            elif isinstance(info, dict):
-                mid = info.get("mid") or info.get("uid") or info.get("mid_str")
-                if mid:
-                    try:
-                        followsIDs.add(int(mid))
-                    except (TypeError, ValueError):
-                        continue
-        return followsIDs
-
-    @staticmethod
-    def _build_room_rows(followsIDs, room_map):
-        room_rows = []
-        for followID in followsIDs:
-            info = room_map.get(str(followID))
-            if not info:
-                continue
-            room_rows.append(
-                [
-                    info.get("uname", ""),
-                    info.get("title", ""),
-                    str(info.get("room_id", "")),
-                    info.get("live_status", 0),
-                ]
-            )
-        return room_rows
-
-    def run(self):
-        if not self.uid:
-            self.roomInfoSummary.emit([])
-            return
-        followsIDs = set()
-        roomIDList = []
-        network_error = None
-        req_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Referer": "https://space.bilibili.com/",
-        }
-        cookies = {}
-        if self.sessionData:
-            cookies["SESSDATA"] = self.sessionData
-        try:
-            follow_list = sync(
-                user.User(
-                    int(self.uid), credential=build_credential(self.credential, sessdata=self.sessionData)
-                ).get_all_followings()
-            )
-            followsIDs = self._extract_follow_ids(follow_list)
-        except Exception as e:
-            network_error = e
-            logging.exception("通过 bilibili-api-python 获取关注列表失败，回退至 HTTP API")
-            try:
-                for p in range(1, 11):
-                    if self.isInterruptionRequested():
-                        return
-                    url = f"https://api.bilibili.com/x/relation/followings?vmid={self.uid}&pn={p}&ps=50&order=desc"
-                    r = http_utils.get(url, headers=req_headers, cookies=cookies)
-                    resp_data = r.json()
-                    if resp_data.get("code") != 0:
-                        logging.warning(f"关注列表获取失败: {resp_data.get('message', '未知错误')}")
-                        break
-                    followList = (resp_data.get("data") or {}).get("list") or []
-                    if not followList:
-                        break
-                    followsIDs.update(self._extract_follow_ids(followList))
-                    self.msleep(200)
-            except Exception as e2:
-                network_error = e2
-                logging.exception("关注列表添加失败")
-
-        followsIDs = list(followsIDs)
-        if not followsIDs:
-            if network_error is not None:
-                # 请求确实失败（网络/接口错误）才算异常
-                logging.error(f"获取关注列表失败（网络错误: {network_error}）— 请检查网络或代理设置")
-            else:
-                # 请求成功但关注数为 0（新号/取消全部关注），属正常情况
-                logging.info("关注列表为空（当前账号未关注任何主播）")
-            self.roomInfoSummary.emit([])
-            return
-
-        for chunk in _chunked(followsIDs, 100):
-            if self.isInterruptionRequested():
-                return
-            try:
-                response = http_utils.post(
-                    "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids",
-                    data=json.dumps({"uids": chunk}),
-                    headers=header,
-                    cookies=cookies,
-                )
-                response.encoding = "utf8"
-                payload = json.loads(response.text)
-                if payload.get("code") != 0:
-                    logging.warning(f"直播状态查询失败: {payload.get('message', '未知错误')}")
-                    continue
-                room_chunk = self._build_room_rows(chunk, payload.get("data", {}))
-                if room_chunk:
-                    roomIDList.extend(room_chunk)
-                    self.roomInfoChunk.emit(room_chunk)
-            except Exception:
-                logging.exception("直播间状态查询失败")
-            self.msleep(100)
-        if not self.isInterruptionRequested():
-            self.roomInfoSummary.emit(roomIDList)
 
 
-class DownloadVTBList(QThread):
-    """更新 VTB 信息"""
-
-    vtbList = Signal(list)
-
-    def __init__(self, parent=None):
-        super(DownloadVTBList, self).__init__(parent)
-
-    def run(self):
-        vtbList = []
-        try:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.141 Safari/537.36"
-            }
-            r = http_utils.get(
-                r"https://raw.githubusercontent.com/BaoZiFly-233/DD_Monitor/master/resources/vtb.csv", headers=headers
-            )
-            # raw URL 返回纯 CSV 文本（每行: 主播名,房号,所属），
-            # 旧解析按 blob 页面 HTML 行号标记 split(">")，对 raw 内容永不命中 -> 名单恒空
-            for line in r.text.split("\n"):
-                if self.isInterruptionRequested():
-                    return
-                line = line.strip()
-                if not line:
-                    continue
-                parts = line.split(",")
-                if len(parts) >= 3 and parts[1].isdigit():
-                    vtbList.append("%s,%s,%s\n" % (parts[0], parts[1], parts[2]))
-        except Exception:
-            logging.exception("vtbs 列表获取失败")
-        # 无论成功失败都发射信号：空列表让 UI 走"更新失败"并恢复按钮，
-        # 避免信号永不发射导致"更新中..."按钮永久卡死且 clicked 断开
-        if not self.isInterruptionRequested():
-            self.vtbList.emit(vtbList)
 
 
 class HotLiverTable(TableWidget):
@@ -1240,227 +857,6 @@ class AddLiverRoomWidget(FluentWindow):
             logging.exception("关注列表添加失败")
 
 
-class CollectLiverInfo(QThread):
-    """批量获取直播间信息
-    + 直播状态 'live_status'
-    + 标题 'title'
-    + 封面 'cover'
-    + 关键帧 'keyframe'
-    + 头像 'face'
-
-    使用 B站 room/v2/Room/get_by_ids + get_status_info_by_uids 批量 API。
-    bilibili-api-python 暂不提供批量接口，手动 HTTP 调用是当前最优方案。
-    """
-
-    liverInfo = Signal(list)
-
-    def __init__(self, roomIDList):
-        super(CollectLiverInfo, self).__init__()
-        self.roomIDList = roomIDList
-        self._running = False
-        self._refresh_requested = False
-        self._wake_event = threading.Event()
-
-    def setRoomIDList(self, roomIDList):
-        self.roomIDList = roomIDList
-        self._refresh_requested = True
-        self._wake_event.set()
-
-    def requestRefresh(self):
-        self._refresh_requested = True
-        self._wake_event.set()
-        if not self.isRunning():
-            self.start()
-
-    def stop(self):
-        """优雅停止轮询"""
-        self._running = False
-        self._wake_event.set()
-
-    def run(self):
-        logging.debug("Collecting Liver Info...")
-        self._running = True
-        while self._running:
-            try:
-                self._wake_event.clear()
-                self._refresh_requested = False
-                # 房间列表为空时跳过网络请求，只等待（避免每 60s 空请求浪费流量）
-                if not self.roomIDList:
-                    if self._running and not self._refresh_requested:
-                        self._wake_event.wait(timeout=60.0)
-                    continue
-                liverInfo = []
-                data = json.dumps({"ids": self.roomIDList})  # 根据直播间房号批量获取直播间信息
-                r = http_utils.post(r"https://api.live.bilibili.com/room/v2/Room/get_by_ids", data=data, headers=header)
-                r.encoding = "utf8"
-                payload = json.loads(r.text)
-                room_uid_data = payload.get("data", {}) if isinstance(payload, dict) else {}
-                uidList = []
-                for roomID in room_uid_data:
-                    uid = room_uid_data[roomID].get("uid")
-                    if uid:
-                        uidList.append(uid)
-
-                status_data = {}
-                if uidList:
-                    data = json.dumps({"uids": uidList})
-                    r = http_utils.post(
-                        r"https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids", data=data, headers=header
-                    )
-                    r.encoding = "utf8"
-                    payload = json.loads(r.text)
-                    status_data = payload.get("data", {}) if isinstance(payload, dict) else {}
-
-                if status_data:
-                    # 构建 room_id → info 字典，O(n) 查找替代 O(n*m) 嵌套循环
-                    room_info_map = {info["room_id"]: (uid, info) for uid, info in status_data.items()}
-                    for roomID in self.roomIDList:
-                        matched = room_info_map.get(roomID)
-                        if matched:
-                            uid, info = matched
-                            keyframe = info.get("keyframe") or info.get("cover") or ""
-                            liverInfo.append(
-                                [
-                                    uid,
-                                    str(roomID),
-                                    info.get("uname", ""),
-                                    info.get("face", ""),
-                                    info.get("live_status", 0),
-                                    keyframe,
-                                    info.get("title", ""),
-                                    info.get("cover", ""),
-                                ]
-                            )
-                        else:
-                            detail = self._fetch_room_detail(roomID)
-                            if detail:
-                                liverInfo.append(detail)
-                else:
-                    # 批量接口失败时逐个兜底，避免卡片长期停在“检测中”
-                    for roomID in self.roomIDList:
-                        detail = self._fetch_room_detail(roomID)
-                        if detail:
-                            liverInfo.append(detail)
-                if liverInfo:
-                    self.liverInfo.emit(liverInfo)
-                # 冷却等待：支持 requestRefresh()/stop() 事件唤醒
-                if self._running and not self._refresh_requested:
-                    self._wake_event.wait(timeout=60.0)
-            except Exception as e:
-                logging.error(str(e))
-                if self._running:
-                    self._wake_event.wait(timeout=3.0)
-
-    @staticmethod
-    def _fetch_room_uname(room_id):
-        room_id = str(room_id)
-        try:
-            response = http_utils.get(
-                "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom",
-                params={"room_id": room_id},
-                headers=header,
-            )
-            payload = response.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, dict):
-                return ((data.get("anchor_info") or {}).get("base_info") or {}).get("uname", "")
-        except Exception:
-            pass
-
-        try:
-            response = http_utils.get(
-                "https://api.live.bilibili.com/room/v1/Room/room_init",
-                params={"id": room_id},
-                headers=header,
-            )
-            payload = response.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, dict):
-                uid = data.get("uid")
-                if uid:
-                    return f"UID:{uid}"
-        except Exception:
-            pass
-        return ""
-
-    @staticmethod
-    def _fetch_room_detail(room_id):
-        room_id = str(room_id)
-        try:
-            response = http_utils.get(
-                "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom",
-                params={"room_id": room_id},
-                headers=header,
-            )
-            payload = response.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, dict):
-                room_info = data.get("room_info") or {}
-                anchor_info = (data.get("anchor_info") or {}).get("base_info") or {}
-                resolved_room_id = room_info.get("room_id") or room_id
-                uid = room_info.get("uid") or anchor_info.get("uid")
-                uname = anchor_info.get("uname") or room_info.get("uname") or ""
-                face = anchor_info.get("face") or ""
-                live_status = room_info.get("live_status", 0)
-                keyframe = room_info.get("keyframe") or room_info.get("cover") or ""
-                title = room_info.get("title", "")
-                return [
-                    uid if uid else None,
-                    str(resolved_room_id),
-                    uname,
-                    face,
-                    live_status,
-                    keyframe,
-                    title,
-                    room_info.get("cover", ""),
-                ]
-        except Exception:
-            pass
-
-        try:
-            response = http_utils.get(
-                "https://api.live.bilibili.com/room/v1/Room/room_init",
-                params={"id": room_id},
-                headers=header,
-            )
-            payload = response.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, dict):
-                resolved_room_id = data.get("room_id") or room_id
-                uid = data.get("uid")
-                if uid:
-                    try:
-                        status_resp = http_utils.post(
-                            "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids",
-                            data=json.dumps({"uids": [uid]}),
-                            headers=header,
-                        )
-                        status_payload = status_resp.json()
-                        status_data = status_payload.get("data") if isinstance(status_payload, dict) else None
-                        if isinstance(status_data, dict):
-                            status_info = status_data.get(str(uid)) or status_data.get(uid)
-                            if isinstance(status_info, dict):
-                                keyframe = status_info.get("keyframe") or status_info.get("cover") or ""
-                                return [
-                                    uid,
-                                    str(status_info.get("room_id") or resolved_room_id),
-                                    status_info.get("uname", f"UID:{uid}"),
-                                    status_info.get("face", ""),
-                                    status_info.get("live_status", 0),
-                                    keyframe,
-                                    status_info.get("title", ""),
-                                    status_info.get("cover", ""),
-                                ]
-                    except Exception:
-                        pass
-                    return [uid, str(resolved_room_id), f"UID:{uid}", "", 0, "", "", ""]
-        except Exception:
-            pass
-
-        uname = CollectLiverInfo._fetch_room_uname(room_id)
-        if uname:
-            return [1, room_id, uname, "", 0, "", "", ""]
-        return None
 
 
 class LiverPanel(QWidget):

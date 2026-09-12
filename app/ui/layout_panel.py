@@ -1,78 +1,114 @@
-"""
-选择布局方式的页面
-"""
+"""Responsive Fluent layout picker with lightweight painted previews."""
 
-from PySide6.QtWidgets import QLabel, QGridLayout
-from PySide6.QtGui import QFont
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEasingCurve, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+from qfluentwidgets_pro import CaptionLabel, FlowLayout, PushButton, SmoothScrollArea
+from qfluentwidgets_pro.common.font import getFont
+
 from app.ui.layout_config import layoutList
+from app.ui.motion import animations_enabled
 from app.ui.title_bar import FluentWindow
 from app.ui.uikit_bridge import current_color, theme_changed
 
 
-class Label(QLabel):
-    """序号标签。用于布局的编号"""
+class LayoutWidget(PushButton):
+    """One button per layout; miniature video cells do not need child widgets."""
 
-    def __init__(self, text):
-        super(Label, self).__init__()
-        self.setText(text)
-        self.setFont(QFont("微软雅黑", 13, QFont.Bold))
-        self.setAlignment(Qt.AlignCenter)
-        self._applyThemeColor()
-        # 跟随全局明暗主题刷新色块（primary 令牌色 + 白字保证对比度）
-        theme_changed().connect(self._applyThemeColor)
+    def __init__(self, layout, number, parent=None):
+        super().__init__(parent)
+        self.number = number
+        self.cells = tuple(tuple(cell) for cell in layout)
+        self.setFixedSize(174, 132)
+        self.setCheckable(True)
+        self.setAutoExclusive(True)
+        self.setAccessibleName(f"{len(layout)} 画面，布局 {number + 1}")
+        self.setToolTip(self.accessibleName())
+        self._caption_font = getFont(12)
+        self._number_font = getFont(10)
+        theme_changed().connect(lambda *_: self.update())
 
-    def _applyThemeColor(self, dark=None):
-        self.setStyleSheet(
-            f"background-color:{current_color('primary')};color:{current_color('on.primary')}"
-        )
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            if self.isChecked():
+                painter.setPen(QPen(QColor(current_color("primary")), 2))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 6, 6)
+            painter.setPen(QColor(current_color("text.primary")))
+            painter.setFont(self._caption_font)
+            painter.drawText(QRectF(12, 8, 150, 20), Qt.AlignVCenter, f"{len(self.cells)} 画面")
+            preview = QRectF(12, 36, self.width() - 24, self.height() - 48)
+            rows = max(y + h for y, x, h, w in self.cells)
+            cols = max(x + w for y, x, h, w in self.cells)
+            painter.setFont(self._number_font)
+            for index, (y, x, h, w) in enumerate(self.cells):
+                cell = QRectF(
+                    preview.left() + preview.width() * x / cols,
+                    preview.top() + preview.height() * y / rows,
+                    preview.width() * w / cols,
+                    preview.height() * h / rows,
+                ).adjusted(1, 1, -1, -1)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(current_color("primary.subtle")))
+                painter.drawRoundedRect(cell, 2, 2)
+                painter.setPen(QColor(current_color("primary")))
+                painter.drawText(cell, Qt.AlignCenter, str(index + 1))
+        finally:
+            painter.end()
 
 
-class LayoutWidget(QLabel):
-    """布局表示
-    展示一种布局
-    """
+class _LayoutGallery(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.flow = FlowLayout(self, needAni=True)
+        self.flow.setContentsMargins(8, 8, 8, 8)
+        self.flow.setHorizontalSpacing(12)
+        self.flow.setVerticalSpacing(12)
+        self.flow.setAnimation(180, QEasingCurve.OutCubic)
 
-    clicked = Signal(int)
-
-    def __init__(self, layout, number):
-        super(LayoutWidget, self).__init__()
-        self.number = number  # 布局编号
-        mainLayout = QGridLayout(self)
-        for index, rect in enumerate(layout):
-            y, x, h, w = rect
-            mainLayout.addWidget(Label(str(index + 1)), y, x, h, w)
-
-    def mousePressEvent(self, QMouseEvent):
-        self.clicked.emit(self.number)
-
-    def enterEvent(self, QEvent):
-        # hover 色取自主题令牌（primary.subtle），下次进入时随主题刷新
-        self.setStyleSheet(f"background-color:{current_color('primary.subtle')}")
-
-    def leaveEvent(self, QEvent):
-        self.setStyleSheet("background-color:#00000000")
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        height = self.flow.heightForWidth(max(1, event.size().width()))
+        if self.minimumHeight() != height:
+            self.setMinimumHeight(height)
 
 
 class LayoutSettingPanel(FluentWindow):
-    """布局选择窗口"""
-
     layoutConfig = Signal(list)
 
     def __init__(self):
-        super(LayoutSettingPanel, self).__init__(title="选择布局方式")
-        self.resize(1280, 720)
-
-        # 排列各种布局方式
-        mainLayout = QGridLayout(self)
-        mainLayout.setSpacing(15)
-        mainLayout.setContentsMargins(15, 15, 15, 15)
-        layoutWidgetList = []
+        super().__init__(title="选择播放布局")
+        self.resize(960, 660)
+        self.setMinimumSize(420, 320)
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(16, 12, 16, 16)
+        main_layout.addWidget(CaptionLabel("选择画面数量与排列。切换布局会保留仍在显示的直播。"))
+        self.scrollArea = SmoothScrollArea(self)
+        self.scrollArea.setWidgetResizable(True)
+        self.scrollArea.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scrollArea.enableTransparentBackground()
+        self.gallery = _LayoutGallery()
+        self.scrollArea.setWidget(self.gallery)
+        main_layout.addWidget(self.scrollArea)
+        self.previews = []
         for index, layout in enumerate(layoutList):
-            widget = LayoutWidget(layout, index)
-            widget.clicked.connect(self.sendLayout)
-            mainLayout.addWidget(widget, index // 4, index % 4)
-            layoutWidgetList.append(widget)
+            button = LayoutWidget(layout, index, self.gallery)
+            button.clicked.connect(lambda checked=False, index=index: self.sendLayout(index))
+            self.gallery.flow.addWidget(button)
+            self.previews.append(button)
+
+    def setCurrentLayout(self, layout):
+        current = [tuple(cell) for cell in layout]
+        for button in self.previews:
+            button.setChecked(list(button.cells) == current)
+
+    def showEvent(self, event):
+        self.gallery.flow.needAni = animations_enabled()
+        super().showEvent(event)
 
     def sendLayout(self, number):
         self.layoutConfig.emit(layoutList[number])

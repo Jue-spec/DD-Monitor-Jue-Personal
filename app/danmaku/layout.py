@@ -98,7 +98,8 @@ class RollLayout:
         if start_x <= 0 or self.usable_height <= 0:
             return None
 
-        speed = self._resolve_speed(width)
+        duration = max(5.0, float(duration))
+        speed = self._resolve_speed(width, duration)
         duration = (start_x + width) / speed
         candidate = RollTrack(
             y=0.0,
@@ -176,8 +177,12 @@ class RollLayout:
     def usable_height(self):
         return max(0, int(self._height * self._metrics.display_ratio) - self._metrics.top_padding)
 
-    def _resolve_speed(self, width):
-        return (width / 5.0 + self._base_speed) * self._speed_factor
+    def _resolve_speed(self, width, duration):
+        # 每条弹幕都在同一个 requested duration 内完成“从右边界到左边界”
+        # 的穿屏；长句因此速度更高，但 _is_collided 会在可能追上前拒绝
+        # 该轨道，避免重叠。速度本身并不保证任意发射时刻都不会追赶。
+        duration = max(5.0, float(duration))
+        return max(1.0, (self._width + width) / duration) * self._speed_factor
 
     @staticmethod
     def _is_collided(track, candidate, now):

@@ -58,3 +58,39 @@ def test_reopened_dialog_reuses_widget_and_discards_unapplied_values(qapp, tmp_p
     assert not dialog._settings_applied
     dialog.close()
     dialog.deleteLater()
+
+
+def test_semantic_navigation_and_legacy_indices(qapp, tmp_path):
+    dialog = _dialog(tmp_path)
+    assert dialog.tabWidget._stack.count() == 4
+    for name, expected in (("playback", 0), ("danmaku", 1), ("workspace", 2), ("about", 3)):
+        dialog.selectSection(name)
+        assert dialog.tabWidget.currentIndex() == expected
+    dialog.tabWidget.setLegacyIndex(5)
+    assert dialog.tabWidget.currentIndex() == 3
+    dialog.deleteLater()
+
+
+def test_rapid_navigation_finishes_on_requested_page(qapp, tmp_path):
+    dialog = _dialog(tmp_path)
+    dialog.show()
+    for index in (1, 2, 3, 0, 2):
+        dialog.tabWidget.setCurrentIndex(index)
+    qapp.processEvents()
+    assert dialog.tabWidget.currentIndex() == 2
+    assert dialog.tabWidget._stack.currentWidget().geometry().top() >= 0
+    dialog.close()
+    dialog.deleteLater()
+
+
+def test_merged_pages_are_scrollable_in_narrow_dialog(qapp, tmp_path):
+    dialog = _dialog(tmp_path)
+    dialog.resize(430, 360)
+    dialog.selectSection("playback")
+    qapp.processEvents()
+    page = dialog.tabWidget._stack.currentWidget()
+    assert page.verticalScrollBar().maximum() > 0
+    dialog.selectSection("workspace")
+    qapp.processEvents()
+    assert dialog.tabWidget._stack.currentWidget().verticalScrollBar().maximum() > 0
+    dialog.deleteLater()

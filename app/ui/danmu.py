@@ -1,17 +1,19 @@
 """将弹幕机分离出来单独开发"""
 
 from PySide6.QtWidgets import (
-    QLabel,
     QWidget,
     QGridLayout,
+    QHBoxLayout,
     QVBoxLayout,
     QFrame,
+    QSizeGrip,
 )
 from PySide6.QtGui import QColor, QPainterPath
 from PySide6.QtCore import Qt, Signal, QPoint, QRectF
 from app.ui.common_widget import Slider  # 保留：sliderValue 信号被主窗口/弹幕机连接
 from app.ui.title_bar import FluentWindow
 from qfluentwidgets_pro import (
+    BodyLabel,
     CheckBox,
     ComboBox,
     EditableComboBox,
@@ -31,7 +33,23 @@ from app.core.constants import DISPLAY_RATIOS  # noqa: F401
 # 弹幕配置数据类（独立模块，纯数据无 Qt 依赖；重导出兼容旧导入路径）
 from app.danmaku.settings import DanmakuSettings  # noqa: F401
 
-class Bar(QLabel):
+
+def _slider_value_control(slider, suffix="%"):
+    container = QWidget()
+    layout = QHBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+    layout.addWidget(slider)
+    label = BodyLabel()
+    label.setFixedWidth(48)
+    label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    slider.valueChanged.connect(lambda value: label.setText(f"{value}{suffix}"))
+    label.setText(f"{slider.value()}{suffix}")
+    layout.addWidget(label)
+    return container
+
+
+class Bar(BodyLabel):
     """自定义标题栏"""
 
     moveSignal = Signal(QPoint)
@@ -53,8 +71,10 @@ class Bar(QLabel):
             self.setStyleSheet("background: rgba(255,255,255,0.82)")
 
     def mousePressEvent(self, event):
-        self.startPos = event.pos()
-        self.pressToken = True
+        if event.button() == Qt.LeftButton:
+            self.startPos = event.pos()
+            self.pressToken = True
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         self.pressToken = False
@@ -101,7 +121,12 @@ class BrowserOptionWidget(QWidget):
 
         self.opacitySlider = Slider()
         self.opacitySlider.setValue(setting[0])
-        _card(FluentIcon.ALBUM, "窗体透明度", "弹幕窗整体透明度", self.opacitySlider)
+        _card(
+            FluentIcon.ALBUM,
+            "窗体透明度",
+            "弹幕窗整体透明度",
+            _slider_value_control(self.opacitySlider),
+        )
 
         self.horizontalCombobox = ComboBox()
         self.horizontalCombobox.addItems(["%d" % x + "%" for x in range(10, 110, 10)])
@@ -139,15 +164,20 @@ class TextOption(FluentWindow):
     """弹幕机选项独立窗口。"""
 
     def __init__(self, setting=None, parent=None):
-        super().__init__(parent=parent, title="弹幕窗设置")
-        self.resize(380, 460)
+        super().__init__(parent=parent, title="当前直播间 · 弹幕姬设置")
+        self.resize(590, 620)
+        self.setMinimumSize(460, 320)
         self.setWindowFlag(Qt.WindowStaysOnTopHint)
         self.optionPage = BrowserOptionWidget(setting, self)
         for name in BrowserOptionWidget.CONTROL_NAMES:
             setattr(self, name, getattr(self.optionPage, name))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.optionPage)
+        scroll = SmoothScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.enableTransparentBackground()
+        scroll.setWidget(self.optionPage)
+        layout.addWidget(scroll)
 
 
 class TextBrowser(AcrylicWidget, QWidget):
@@ -161,11 +191,14 @@ class TextBrowser(AcrylicWidget, QWidget):
     closeSignal = Signal()
     moveSignal = Signal(QPoint)
     optionWidgetCreated = Signal(object)
+    sizeResetRequested = Signal()
 
     def __init__(self, parent, event_model=None):
         super().__init__(parent)
         self.optionWidget = None
-        self.setWindowTitle("弹幕机")
+        self._user_resized = False
+        self._programmatic_resize = False
+        self.setWindowTitle("弹幕姬")
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
 
@@ -175,7 +208,7 @@ class TextBrowser(AcrylicWidget, QWidget):
         layout.setSpacing(6)
 
         # 标题栏（透明底，由毛玻璃背景透出）
-        self.bar = Bar(" 弹幕机")
+        self.bar = Bar(" 弹幕姬")
         self.bar.moveSignal.connect(self.moveWindow)
         layout.addWidget(self.bar, 0, 0, 1, 8)
         # 弹幕选项菜单
@@ -183,7 +216,12 @@ class TextBrowser(AcrylicWidget, QWidget):
         self.optionButton.setFixedSize(30, 30)
         self.optionButton.setToolTip("弹幕设置")
         self.optionButton.clicked.connect(self.showOptionWidget)
-        layout.addWidget(self.optionButton, 0, 8, 1, 1, alignment=Qt.AlignVCenter)
+        layout.addWidget(self.optionButton, 0, 7, 1, 1, alignment=Qt.AlignVCenter)
+        self.resetSizeButton = TransparentToolButton(FluentIcon.FIT_PAGE, self)
+        self.resetSizeButton.setFixedSize(30, 30)
+        self.resetSizeButton.setToolTip("恢复自动尺寸")
+        self.resetSizeButton.clicked.connect(self.resetAutoSize)
+        layout.addWidget(self.resetSizeButton, 0, 8, 1, 1, alignment=Qt.AlignVCenter)
         # 关闭按钮
         self.closeButton = TransparentToolButton(FluentIcon.CLOSE, self)
         self.closeButton.setFixedSize(30, 30)
@@ -193,6 +231,9 @@ class TextBrowser(AcrylicWidget, QWidget):
 
         self.workbench = DanmakuWorkbench(self, max_events=500, event_model=event_model)
         layout.addWidget(self.workbench, 1, 0, 1, 10)
+        self.sizeGrip = QSizeGrip(self)
+        self.sizeGrip.setFixedSize(18, 18)
+        self.sizeGrip.raise_()
 
         self._panel_opacity = 0.55
         self._apply_theme_colors()
@@ -227,6 +268,12 @@ class TextBrowser(AcrylicWidget, QWidget):
     def setTranslationRules(self, words):
         self.workbench.setTranslationRules(words)
 
+    def setConnectionState(self, state):
+        self.workbench.setConnectionState(state)
+
+    def setRuntimeMetrics(self, metrics):
+        self.workbench.setRuntimeMetrics(metrics)
+
     def setFontSize(self, size):
         self.workbench.setFontSize(size)
 
@@ -260,6 +307,24 @@ class TextBrowser(AcrylicWidget, QWidget):
     def moveWindow(self, moveDelta):
         self.moveSignal.emit(self.pos() + moveDelta)
 
+    def setSuggestedSize(self, width, height):
+        if self._user_resized:
+            return
+        self._programmatic_resize = True
+        self.resize(max(300, int(width)), max(220, int(height)))
+        self._programmatic_resize = False
+
+    def resetAutoSize(self):
+        self._user_resized = False
+        self.sizeResetRequested.emit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sizeGrip.move(self.width() - self.sizeGrip.width() - 2, self.height() - self.sizeGrip.height() - 2)
+        self.sizeGrip.raise_()
+        if self.isVisible() and not self._programmatic_resize:
+            self._user_resized = True
+
 
 class RollingOptionWidget(QWidget):
     """滚动弹幕设置面板（SettingCard 卡片化）"""
@@ -283,7 +348,12 @@ class RollingOptionWidget(QWidget):
         # 弹幕透明度
         self.opacitySlider = Slider()
         self.opacitySlider.setValue(int(settings_dict.get("opacity", 50)))
-        _card(FluentIcon.ALBUM, "弹幕透明度", "滚动弹幕整体透明度", self.opacitySlider)
+        _card(
+            FluentIcon.ALBUM,
+            "弹幕透明度",
+            "滚动弹幕整体透明度",
+            _slider_value_control(self.opacitySlider),
+        )
 
         # 显示区域
         self.displayAreaCombobox = ComboBox()
@@ -313,13 +383,23 @@ class RollingOptionWidget(QWidget):
         self.speedSlider = FluentSlider(Qt.Horizontal)
         self.speedSlider.setRange(50, 200)
         self.speedSlider.setValue(int(settings_dict.get("speed_percent", 85)))
-        _card(FluentIcon.PLAY, "弹幕速度", "滚动速度（50-200%）", self.speedSlider)
+        _card(
+            FluentIcon.PLAY,
+            "弹幕速度",
+            "滚动速度（50-200%）",
+            _slider_value_control(self.speedSlider),
+        )
 
         # 描边粗细
         self.strokeWidthSlider = FluentSlider(Qt.Horizontal)
         self.strokeWidthSlider.setRange(0, 60)
         self.strokeWidthSlider.setValue(int(settings_dict.get("stroke_width", 30)))
-        _card(FluentIcon.EDIT, "描边粗细", "文字描边宽度", self.strokeWidthSlider)
+        _card(
+            FluentIcon.EDIT,
+            "描边粗细",
+            "文字描边宽度",
+            _slider_value_control(self.strokeWidthSlider, suffix=""),
+        )
 
         # 阴影效果
         self.shadowEnabledCheckBox = CheckBox()
@@ -330,7 +410,12 @@ class RollingOptionWidget(QWidget):
         self.shadowStrengthSlider = FluentSlider(Qt.Horizontal)
         self.shadowStrengthSlider.setRange(0, 100)
         self.shadowStrengthSlider.setValue(int(settings_dict.get("shadow_strength", 35)))
-        _card(FluentIcon.EDIT, "阴影强度", "投影强度", self.shadowStrengthSlider)
+        _card(
+            FluentIcon.EDIT,
+            "阴影强度",
+            "投影强度",
+            _slider_value_control(self.shadowStrengthSlider),
+        )
 
         # 允许顶部弹幕
         self.topEnabledCheckBox = CheckBox()

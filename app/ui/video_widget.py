@@ -4,116 +4,58 @@ DD监控室视频播放窗口 - MPV 内核版本
 降低 CPU 和内存占用
 """
 
-import os
 import sys
 import time
-from PySide6.QtWidgets import QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QWidget
-from PySide6.QtGui import QDesktopServices, QDrag, QFont, QCursor
-from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtWidgets import QApplication, QFrame, QGridLayout, QHBoxLayout, QSizePolicy, QWidget
+from PySide6.QtGui import QDesktopServices, QDrag, QFont, QCursor, QColor, QLinearGradient, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from app.core.bili_credential import normalize_credential_data
 from app.ui.title_bar import AppTitleBar, FramelessWindowBase, TITLE_BAR_HEIGHT, apply_fullscreen_style
 from app.danmaku.events import DanmakuEvent
 from app.danmaku.model import DanmakuEventModel
 from app.media.remote import remoteThread
-from app.media.stream import FetchRoomInfo, GetStreamURL, StreamResult, is_valid_stream_url
+from app.media.stream import FetchRoomInfo, GetStreamURL, StreamResult
+from app.media.stream_selection import StreamHistory, is_valid_stream_url, lower_quality
+from app.media.playback_events import MpvEventTracker
+from app.media.playback_health import PlaybackHealth, retry_delay_ms
 from app.core.constants import DISPLAY_RATIOS
 from app.danmaku.settings import DanmakuSettings
 from app.ui.danmu import TextBrowser
+from app.ui.drag_payload import (
+    PLAYER_MIME,
+    ROOM_MIME,
+    decode_payload,
+    set_player_payload,
+)
 from app.danmaku.renderer import DanmakuRenderer
 from app.media.mpv_gl_widget import MpvGLWidget
-from qfluentwidgets_pro import FluentIcon, Icon, RoundMenu, Slider as FluentSlider
+from qfluentwidgets_pro import (
+    BodyLabel, CaptionLabel, StrongBodyLabel, TransparentToolButton,
+    FluentIcon, Icon, RoundMenu, Slider as FluentSlider,
+)
 from app.ui.uikit_bridge import current_color, theme_changed
+from app.ui.motion import FadeVisibility
 import logging
 import warnings
 from datetime import datetime
 from app.core import http_utils
-
-_MPV_DLL_HANDLES = []
-_MPV_MODULE = None
-
-# DD_Monitor supplies its own Qt controls, shortcuts, settings and danmaku
-# overlay. Loading mpv's built-in Lua/JS UI scripts is therefore redundant.
-# The bundled Windows libmpv build raises LuaJIT SEH exceptions while those
-# scripts initialize, which is unsafe when many players start concurrently.
-MPV_EMBEDDED_SCRIPT_OPTIONS = {
-    "load_scripts": False,
-    "load_stats_overlay": False,
-    "load_console": False,
-    "load_commands": False,
-    "load_auto_profiles": False,
-    "load_select": False,
-    "load_context_menu": False,
-    "load_positioning": False,
-}
+from app.media.mpv_runtime import load_mpv_module, MPV_EMBEDDED_SCRIPT_OPTIONS
 
 
-def prepare_mpv_runtime():
-    candidate_dirs = []
-
-    def add_candidate(path):
-        if not path:
-            return
-        abs_path = os.path.abspath(path)
-        if os.path.isdir(abs_path) and abs_path not in candidate_dirs:
-            candidate_dirs.append(abs_path)
-
-    module_dir = os.path.dirname(os.path.abspath(__file__))
-    add_candidate(module_dir)
-    add_candidate(os.path.dirname(module_dir))
-    # 项目根目录：app/ui/video_widget.py → 上溯三级（libmpv-2.dll 位于根目录）
-    add_candidate(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-
-    if getattr(sys, "frozen", False):
-        add_candidate(os.path.dirname(sys.executable))
-
-    add_candidate(getattr(sys, "_MEIPASS", None))
-
-    for base_dir in tuple(candidate_dirs):
-        add_candidate(os.path.join(base_dir, "mpv"))
-
-    current_path = os.environ.get("PATH", "")
-    path_entries = [entry for entry in current_path.split(os.pathsep) if entry]
-    prepend_entries = [entry for entry in candidate_dirs if entry not in path_entries]
-    if prepend_entries:
-        os.environ["PATH"] = os.pathsep.join(prepend_entries + path_entries)
-
-    if os.name == "nt" and hasattr(os, "add_dll_directory"):
-        for candidate_dir in candidate_dirs:
-            try:
-                _MPV_DLL_HANDLES.append(os.add_dll_directory(candidate_dir))
-            except (FileNotFoundError, OSError):
-                continue
-
-    return candidate_dirs
 
 
-def load_mpv_module():
-    global _MPV_MODULE
-    if _MPV_MODULE is not None:
-        return _MPV_MODULE
-
-    prepare_mpv_runtime()
-    try:
-        import mpv as mpv_module
-    except (ImportError, OSError):
-        logging.warning("python-mpv 未安装或 libmpv 未找到，后续调用将重试")
-        return None
-
-    _MPV_MODULE = mpv_module
-    return _MPV_MODULE
 
 
 header = http_utils.DEFAULT_HEADERS
 
 
-class PushButton(QPushButton):
-    """文字/图标按钮"""
+class PushButton(TransparentToolButton):
+    """Compact Fluent controls for the playback overlay."""
 
     def __init__(self, icon="", text=""):
         super(PushButton, self).__init__()
         self.setFixedSize(30, 30)
         self.setIconSize(QSize(16, 16))
-        self.setStyleSheet("background-color:#00000000")
         if icon:
             self.setIcon(icon)
         elif text:
@@ -126,6 +68,39 @@ class VideoFrame(MpvGLWidget):
     def __init__(self, danmaku_renderer, parent=None):
         super(VideoFrame, self).__init__(danmaku_renderer=danmaku_renderer, parent=parent)
         self.setAcceptDrops(True)
+
+
+class PlaybackPlaceholder(BodyLabel):
+    """Static empty-state artwork in the UI layer, independent of the video FBO."""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            gradient = QLinearGradient(0, 0, self.width(), self.height())
+            gradient.setColorAt(0, QColor(current_color("bg.elevated")))
+            gradient.setColorAt(1, QColor(current_color("bg.muted")))
+            painter.fillRect(self.rect(), gradient)
+            if self.width() >= 140 and self.height() >= 115:
+                center = QPointF(self.width() / 2, self.height() / 2 - 30)
+                accent = QColor(current_color("primary"))
+                accent.setAlpha(16)
+                painter.setBrush(accent)
+                accent.setAlpha(36)
+                painter.setPen(QPen(accent, 1))
+                painter.drawRoundedRect(QRectF(center.x() - 23, center.y() - 23, 46, 46), 13, 13)
+                ink = QColor(current_color("text.tertiary"))
+                painter.setPen(QPen(ink, 1.4))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRoundedRect(QRectF(center.x() - 11, center.y() - 8, 22, 16), 3, 3)
+                painter.setBrush(ink)
+                painter.setPen(Qt.NoPen)
+                painter.drawPolygon(QPolygonF([QPointF(center.x() - 2, center.y() - 4),
+                                              QPointF(center.x() + 5, center.y()),
+                                              QPointF(center.x() - 2, center.y() + 4)]))
+        finally:
+            painter.end()
+        super().paintEvent(event)
 
 
 class VideoWidget(FramelessWindowBase, QFrame):
@@ -150,6 +125,7 @@ class VideoWidget(FramelessWindowBase, QFrame):
     muteExceptKey = Signal()
     closePopWindow = Signal(list)
     danmakuEvent = Signal(object)
+    playbackEnded = Signal(object)
 
     def __init__(
         self,
@@ -211,6 +187,25 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self._stream_url = ""
         self._stream_candidates = []  # 候选流列表（setMedia 时填充）
         self._stream_candidate_index = -1
+        self._streamHistory = StreamHistory()
+        self._currentCandidate = None
+        self._attemptedUrls = set()
+        self._acceptedQualities = ()
+        self._currentEntryId = None
+        self._mpvEvents = MpvEventTracker()
+        self._mpvCallbackRegistered = False
+        self._ended = False
+        self._recoveryAction = ""
+        self._recoveryKind = "unknown"
+        self._playbackHealth = PlaybackHealth()
+        self._playbackSuspended = False
+        self._shuttingDown = False
+        self._needsStream = False
+        self._streamQuality = self.quality
+        self._loadedQuality = self.quality
+        self._qualityPreference = self.quality
+        self._streamFetchedAt = 0.0
+        self._connectionMessage = ""
 
         # 容器设置
         self.setFrameShape(QFrame.Box)
@@ -220,8 +215,6 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.name_str = f"悬浮窗{self.id}" if self.top else f"嵌入窗{self.id}"
         if top:
             self.setWindowFlags(Qt.Window)
-        else:
-            self.setStyleSheet("#video{border-width:1px;border-style:solid;border-color:gray}")
         if top:
             # 悬浮窗统一无边框 + Fluent 标题栏（须在所有窗口标志设置后初始化）
             self._initFrameless()
@@ -283,17 +276,24 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.videoFrame.doubleClicked.connect(self.doubleClick)
         layout.addWidget(self.videoFrame, 0, 0, 12, 12)
 
-        self.emptyStateLabel = QLabel(f"窗口 {self.id + 1}\n未加载直播间")
+        self.emptyStateLabel = PlaybackPlaceholder(f"窗口 {self.id + 1}\n拖入直播间，开始观看")
         self.emptyStateLabel.setAlignment(Qt.AlignCenter)
         self.emptyStateLabel.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.emptyStateLabel.setFont(QFont("Microsoft YaHei", 10))
         layout.addWidget(self.emptyStateLabel, 0, 0, 12, 12)
 
+        self.dropHintLabel = StrongBodyLabel(f"释放到窗口 {self.id + 1}")
+        self.dropHintLabel.setAlignment(Qt.AlignCenter)
+        self.dropHintLabel.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.dropHintLabel.setFont(QFont("Microsoft YaHei UI", 10, QFont.DemiBold))
+        self.dropHintLabel.hide()
+        layout.addWidget(self.dropHintLabel, 4, 3, 4, 6)
+
         # 直播间标题
-        self.topLabel = QLabel()
+        self.topLabel = StrongBodyLabel()
         self.topLabel.setFixedHeight(30)
+        self.topLabel.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.topLabel.setObjectName("frame")
-        self.topLabel.setFont(QFont("微软雅黑", 15, QFont.Bold))
         layout.addWidget(self.topLabel, 0, 0, 1, 12)
         self.topLabel.hide()
 
@@ -301,21 +301,25 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.frame = QWidget()
         self.frame.setObjectName("frame")
         self.frame.setFixedHeight(50)
+        self.frame.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         frameLayout = QHBoxLayout(self.frame)
-        frameLayout.setContentsMargins(0, 0, 0, 0)
+        frameLayout.setContentsMargins(6, 0, 6, 0)
+        frameLayout.setSpacing(4)
         layout.addWidget(self.frame, 11, 0, 1, 12)
         self.frame.hide()
+        self._title_transition = FadeVisibility(self.topLabel)
+        self._controls_transition = FadeVisibility(self.frame)
         self._controls_keep_until = 0.0
         self._controls_hide_timer = QTimer(self)
         self._controls_hide_timer.setSingleShot(True)
         self._controls_hide_timer.timeout.connect(self._hideControlsIfNeeded)
 
-        self.titleLabel = QLabel()
+        self.titleLabel = CaptionLabel()
         self.titleLabel.setMaximumWidth(135)
         self.titleLabel.setStyleSheet("background-color:#00000000")
         self.setTitle()
         frameLayout.addWidget(self.titleLabel)
-        self.timestampLabel = QLabel()
+        self.timestampLabel = CaptionLabel()
         self.timestampLabel.setMaximumWidth(100)
         self.timestampLabel.setStyleSheet("background-color:#00000000")
         self.timestampLabel.setText("0:00:00")
@@ -336,10 +340,10 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.slider.setValue(self.volume)
         self.slider.valueChanged.connect(self.setVolume)
         frameLayout.addWidget(self.slider)
-        self.danmuButton = PushButton(text="弹")
+        self.danmuButton = PushButton(Icon(FluentIcon.CHAT))
         self.danmuButton.clicked.connect(lambda: self.cycleDanmuDisplayMode())
         frameLayout.addWidget(self.danmuButton)
-        self.danmuDensityLabel = QLabel("")
+        self.danmuDensityLabel = CaptionLabel("")
         self.danmuDensityLabel.setFixedWidth(32)
         self.danmuDensityLabel.setAlignment(Qt.AlignCenter)
         self.danmuDensityLabel.setStyleSheet("color:#aaa;font-size:10px;background:transparent")
@@ -350,12 +354,17 @@ class VideoWidget(FramelessWindowBase, QFrame):
         for control_button in (self.play, self.reload, self.volumeButton, self.danmuButton, self.stop):
             control_button.pressed.connect(self._onControlInteracted)
             control_button.clicked.connect(self._onControlInteracted)
+        self.play.setToolTip("播放 / 暂停")
+        self.reload.setToolTip("重新连接直播")
+        self.volumeButton.setToolTip("静音 / 恢复声音")
+        self.stop.setToolTip("停止播放")
+        self.slider.setToolTip("播放音量")
 
         # ---- IO 线程 ----
         self.getMediaURL = GetStreamURL(self.sessionData)
         self.getMediaURL.credential = self.credential
         self.getMediaURL.streamUrl.connect(self.setMedia)
-        self.getMediaURL.downloadError.connect(self.mediaReload)
+        self.getMediaURL.downloadError.connect(self._onStreamFailure)
         self.getMediaURL.finished.connect(self._onStreamFetchFinished)
         # 线程运行中收到新房间请求时置位，线程结束由 finished 回调补发
         self._streamFetchPending = False
@@ -368,6 +377,9 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.danmakuModel = DanmakuEventModel(self, max_events=500)
         self._danmakuHistoryRoomId = str(self.roomID)
         self.danmu = remoteThread(self.roomID, self.sessionData)
+        self._danmuConnectionState = None
+        self.danmu.stateChanged.connect(self._onDanmuStateChanged)
+        self.danmu.historyLoaded.connect(self._onDanmuHistoryLoaded)
         self._danmuPendingRestart = False
         self._danmuConnectionSerial = 0
         self._activeDanmuConnectionId = 0
@@ -382,6 +394,13 @@ class VideoWidget(FramelessWindowBase, QFrame):
 
         self.checkPlaying = QTimer(self)
         self.checkPlaying.timeout.connect(self.checkPlayStatus)
+        self._recoveryTimer = QTimer(self)
+        self._recoveryTimer.setSingleShot(True)
+        self._recoveryTimer.timeout.connect(self._retryPlayback)
+        self.playbackEnded.connect(self._onPlaybackEnded, Qt.QueuedConnection)
+        self._roomPollTimer = QTimer(self)
+        self._roomPollTimer.setInterval(30000 + self.id * 73)
+        self._roomPollTimer.timeout.connect(self._pollRoomInfo)
 
         if resize:
             self.resize(resize[0], resize[1])
@@ -409,14 +428,24 @@ class VideoWidget(FramelessWindowBase, QFrame):
     def _applyThemeColors(self, dark=None):
         """按当前主题刷新控制条、标题栏与空状态颜色。"""
         bg = current_color("bg.elevated")
+        self.setStyleSheet(f"#video{{border:1px solid {current_color('border')};}}")
         self.topLabel.setStyleSheet(f"background-color:{bg}")
         self.frame.setStyleSheet(f"background-color:{bg}")
         self.emptyStateLabel.setStyleSheet(
-            f"background-color:transparent;color:{current_color('text.tertiary')};"
+            f"background-color:transparent;color:{current_color('text.secondary')};padding-top:54px;"
+        )
+        self.dropHintLabel.setStyleSheet(
+            f"color:{current_color('on.primary')};"
+            f"background-color:{current_color('primary')};"
+            "border-radius:6px;padding:8px 12px;"
         )
 
     def _updateEmptyState(self):
-        self.emptyStateLabel.setVisible(self.roomID in ("", "0"))
+        if self.roomID in ("", "0"):
+            self.emptyStateLabel.setText(f"窗口 {self.id + 1}\n拖入直播间，开始观看")
+        elif self._connectionMessage:
+            self.emptyStateLabel.setText(self._connectionMessage)
+        self.emptyStateLabel.setVisible(not self._stream_url)
 
     def ensureTextBrowser(self):
         if self.textBrowser is not None:
@@ -426,6 +455,7 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.textBrowser.closeSignal.connect(self.closeDanmu)
         self.textBrowser.moveSignal.connect(self.moveTextBrowser)
         self.textBrowser.optionWidgetCreated.connect(self._wireTextBrowserOptions)
+        self.textBrowser.sizeResetRequested.connect(self.applyDanmuSettings)
 
         self.applyDanmuSettings()
         if not self.textSetting[0]:
@@ -483,7 +513,10 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.textBrowser.setFontSize(browser_font_size)
         self.textBrowser.setTranslationRules(self.filters)
         self.textBrowser.setDisplayFilters(self.textSetting[4], self.textSetting[7])
-        self.textBrowser.resize(self.width() * self.horiPercent, self.height() * self.vertPercent)
+        if self._danmuConnectionState is not None:
+            self.textBrowser.setConnectionState(self._danmuConnectionState)
+        self.textBrowser.setRuntimeMetrics(self.scrollingDanmaku.metrics())
+        self.textBrowser.setSuggestedSize(self.width() * self.horiPercent, self.height() * self.vertPercent)
 
     def _rollingSpeedFactor(self):
         return max(0.5, min(int(self.rollingSetting.get("speed_percent", 85)) / 100.0, 2.0))
@@ -496,9 +529,10 @@ class VideoWidget(FramelessWindowBase, QFrame):
         rolling_base_size = int(self.rollingSetting.get("font_size", self.textSetting[6])) + 5
         overlay_base_size = max(24, int(rolling_base_size * 2.2))
         scale = self._resolveDanmakuScale()
-        browser_font_size = max(self._minBrowserFontSize, int(round(browser_base_size * scale)))
-        overlay_font_size = max(self._minOverlayFontSize, int(round(overlay_base_size * scale)))
-        browser_font_size = min(browser_font_size, browser_base_size)
+        # The chat window is a reading surface, independent of video tile size.
+        # Video text scales more gently so medium tiles retain readable glyphs.
+        browser_font_size = max(self._minBrowserFontSize, browser_base_size)
+        overlay_font_size = max(self._minOverlayFontSize, int(round(overlay_base_size * scale ** 0.5)))
         overlay_font_size = min(overlay_font_size, overlay_base_size)
         return browser_font_size, overlay_font_size
 
@@ -563,6 +597,8 @@ class VideoWidget(FramelessWindowBase, QFrame):
         else:
             self.danmuDensityLabel.setText("")
             self._danmuDensityTimer.stop()
+        if self.textBrowser is not None:
+            self.textBrowser.setRuntimeMetrics(self.scrollingDanmaku.metrics())
 
     def _applyDanmuDisplayState(self, browser_enabled, rolling_enabled, restart_thread=False):
         self.textSetting[0] = bool(browser_enabled)
@@ -691,36 +727,92 @@ class VideoWidget(FramelessWindowBase, QFrame):
             return
         try:
             hwdec_mode = "auto-copy" if self.hardwareDecode else "no"
-            # Windows + OpenGL 渲染路径下硬件解码会导致画面花屏/green frames
-            # MPV 的 gpu-hwdec-interop 在 libmpv + ANGLE 组合下不稳定
-            # 上游追踪: mpv-player/mpv 和 shinchiro/mpv-winbuild-cmake
-            if sys.platform.startswith("win") and hwdec_mode != "no":
-                logging.warning("%s MPV OpenGL 渲染路径暂时禁用硬件解码以规避花屏", self.name_str)
-                hwdec_mode = "no"
             self._mpv = mpv_module.MPV(
                 vo="libmpv",
                 input_cursor="no",
                 input_default_bindings="no",
                 osd_level=0,
                 keep_open="yes",
+                keep_open_pause=False,
                 idle="yes",
                 osc="no",
                 ytdl=False,
                 **MPV_EMBEDDED_SCRIPT_OPTIONS,
-                http_header_fields=f"User-Agent: {header['User-Agent']},Referer: https://live.bilibili.com/",
+                # http-header-fields is comma-delimited; the browser UA itself
+                # contains a comma. Dedicated options preserve it verbatim.
+                user_agent=header["User-Agent"],
+                referrer="https://live.bilibili.com/",
                 hwdec=hwdec_mode,
+                # Copy-back decoding does not require GPU/GL texture interop.
+                # Let mpv fall back to software for unsupported codec/device pairs.
                 gpu_hwdec_interop="no",
                 volume=self.volume,
+                audio_channels="stereo" if self.audioChannel == 5 else "auto-safe",
                 cache="yes",
                 demuxer_max_bytes="50MiB",
                 demuxer_max_back_bytes="20MiB",
+                network_timeout=10,
+                loglevel="warn",
+                # libmpv normally submits frames early then waits inside render().
+                # Schedule them at presentation time so Qt's GUI never sleeps there.
+                video_timing_offset=0,
             )
             logging.info(f"{self.name_str} MPV 实例已创建")
+            self._mpv.observe_property("hwdec-current", self._onHardwareDecodeChanged)
+            self._mpv.register_event_callback(self._onMpvEvent)
+            self._mpvCallbackRegistered = True
             self.videoFrame.setPlayer(self._mpv)
             self.applyDanmuSettings()
         except Exception as e:
             logging.exception("%s MPV 初始化失败: %s", self.name_str, e)
             self._mpv = None
+
+    def setHardwareDecode(self, enabled):
+        """Apply the preference to an existing core as well as future players."""
+        self.hardwareDecode = bool(enabled)
+        if self._mpv is not None:
+            self._mpv.hwdec = "auto-copy" if self.hardwareDecode else "no"
+
+    def _onHardwareDecodeChanged(self, _property, mode):
+        if mode is not None:
+            logging.info("%s 解码状态: requested=%s active=%s", self.name_str,
+                         "auto-copy" if self.hardwareDecode else "no", mode)
+
+    def _onMpvEvent(self, event):
+        """The mpv event thread only copies data; recovery runs on the GUI thread."""
+        result = self._mpvEvents.feed(event)
+        if result is not None and not self._shuttingDown:
+            self.playbackEnded.emit(result)
+
+    def _onPlaybackEnded(self, event):
+        if (self._shuttingDown or event.entry_id != self._currentEntryId
+                or self._currentCandidate is None or self._ended):
+            return
+        self._ended = True
+        logging.info("%s 播放结束: reason=%s error=%s kind=%s", self.name_str,
+                     event.reason, event.error_code, event.kind)
+        if event.kind == "output":
+            self._recoveryTimer.stop()
+            self._recoveryAction = ""
+            self.checkPlaying.stop()
+            self._setConnectionMessage("音视频输出设备初始化失败，请检查设备后重新连接")
+            return
+        self._streamHistory.mark_failed(self._currentCandidate, event.kind)
+        # Preserve a terminal failure received during a pause for explicit resume.
+        self._needsStream = True
+        self._scheduleRecovery(event.kind, use_candidates=True)
+
+    def copyPlaybackSettingsFrom(self, source):
+        """Transfer user settings without copying native handles or amplified volume."""
+        self.quality = source.quality
+        self.set_audio_channel(source.audioChannel)
+        self.volumeAmplify = source.volumeAmplify
+        self.textSetting = DanmakuSettings.from_config_list(source.textSetting.to_config_list())
+        self.rollingSetting = dict(source.rollingSetting)
+        self.setHardwareDecode(source.hardwareDecode)
+        self.mediaMute(2 if source.muted else 1, emit=False)
+        self.setVolume(source.volume)
+        self.applyDanmuSettings()
 
     def get_volume(self):
         """获取当前音量"""
@@ -744,57 +836,114 @@ class VideoWidget(FramelessWindowBase, QFrame):
         return False
 
     def set_audio_channel(self, channel):
-        """设置音频通道（MPV 兼容层）"""
-        self.audioChannel = channel
+        """Keep the legacy numeric config while applying real mpv channel modes."""
+        self.audioChannel = 5 if channel == 5 else 0
+        if self._mpv is not None:
+            self._mpv.audio_channels = "stereo" if self.audioChannel == 5 else "auto-safe"
 
     # ==== 播放状态检测 ====
 
-    def checkPlayStatus(self):
-        """检测播放是否卡住 — 连续多次 idle 才触发重试，避免网络波动误判"""
-        if self.roomID == "0":
-            return
-        if self._mpv and not self.isHidden() and self.liveStatus == 1 and not self.userPause:
-            try:
-                idle = self._mpv.core_idle
-                if idle:
-                    self._idleStreak += 1
-                    if self._idleStreak < 3:  # 连续3次(9s)才确认是真断流
-                        return
-                    if self._tryPlayNextStreamCandidate(max_tries=2):
-                        self._idleStreak = 0
-                        return
-                    self.retryTimes += 1
-                    if self.retryTimes > 8 and self.quality > 80:  # 24s 后降画质重载
-                        old_q = self.quality
-                        self.quality = self._nextLowerQuality(self.quality)
-                        logging.warning("%s 自适应画质: %s -> %s", self.name_str, old_q, self.quality)
-                        self.retryTimes = 0
-                        self._idleStreak = 0
-                        self.mediaReload()
-                    elif self.retryTimes > 4:  # 4×3s=12s 后原画质重载
-                        # 用 elif 避免同一 tick 先原画质 reload 再降画质 reload 的重复请求
-                        self._idleStreak = 0
-                        self.mediaReload()
-                else:
-                    self._idleStreak = 0
-                    self.retryTimes = 0
-            except Exception as e:
-                logging.debug("%s checkPlayStatus 异常: %s", self.name_str, e)
-                self.retryTimes += 1
-                if self.retryTimes > 4:
-                    self.mediaReload()
+    def _mayRecover(self):
+        return (not self._shuttingDown and self.roomID not in ("", "0")
+                and not self.userPause and not self._playbackSuspended)
 
-    @staticmethod
-    def _nextLowerQuality(current):
-        """自适应画质：返回下一档画质"""
-        order = [10000, 400, 250, 80, -1]
+    def _setConnectionMessage(self, text):
+        self._connectionMessage = text
+        self.reload.setToolTip(text or "重新连接直播")
+        if not self._stream_url and self.roomID not in ("", "0"):
+            self.emptyStateLabel.setText(text or "正在连接直播…")
+            self.emptyStateLabel.show()
+        self._updateTitleLabels()
+
+    def checkPlayStatus(self):
+        if not self._mayRecover() or not self._mpv or not self._stream_url or self._ended:
+            return
         try:
-            idx = order.index(current)
-            if idx < len(order) - 1:
-                return order[idx + 1]
-        except ValueError:
-            pass
-        return 80  # 默认降到流畅
+            now = time.monotonic()
+            previous_progress = self._playbackHealth.progress_at
+            expect_video = (self.quality >= 0 and self.videoFrame.isVisible()
+                            and self.videoFrame.frameProgressAvailable
+                            and not self.videoFrame._render_suspended
+                            and any(track.get("type") == "video" and track.get("selected")
+                                    for track in (self._mpv.track_list or [])))
+            state = self._playbackHealth.observe(
+                now, self._mpv.time_pos,
+                eof=bool(self._mpv.eof_reached), idle=bool(self._mpv.idle_active),
+                video_frame=self.videoFrame.videoFrameSerial, expect_video=expect_video,
+            )
+            if self._playbackHealth.position is not None:
+                self.emptyStateLabel.hide()
+            if (self._playbackHealth.progress_at > previous_progress and self._recoveryTimer.isActive()
+                    and self._loadedQuality == self._streamQuality
+                    and (not expect_video or (self._playbackHealth.video_started
+                                              and now - self._playbackHealth.video_progress_at <= 2.5))):
+                self._recoveryTimer.stop()
+                self._recoveryAction = ""
+                self._needsStream = False
+                self._setConnectionMessage("播放已恢复，正在观察线路")
+            if state == "healthy":
+                self._streamHistory.mark_good(self._currentCandidate)
+                if self._loadedQuality == self._streamQuality:
+                    self.retryTimes = 0
+                    self._recoveryTimer.stop()
+                    self._recoveryAction = ""
+                    self._setConnectionMessage("播放稳定")
+            elif state in ("stalled", "video_stalled") and not self._recoveryTimer.isActive():
+                if self.getMediaURL.isRunning() or self.fetchRoomInfo.isRunning():
+                    return
+                kind = "media" if state == "video_stalled" else "unknown"
+                self._streamHistory.mark_failed(self._currentCandidate, kind)
+                self._scheduleRecovery(kind, use_candidates=True)
+        except Exception as error:
+            logging.warning("%s 播放状态读取失败: %s", self.name_str, type(error).__name__)
+            self._scheduleRecovery()
+
+    def _scheduleRecovery(self, kind="unknown", *, use_candidates=False):
+        if not self._mayRecover() or self._recoveryTimer.isActive():
+            return
+        self.retryTimes += 1
+        self._needsStream = True
+        self._recoveryAction = "candidates" if use_candidates else "refresh"
+        self._recoveryKind = kind
+        delay = retry_delay_ms(self.retryTimes, self.id)
+        self._setConnectionMessage(f"连接中断，{(delay + 999) // 1000} 秒后重试")
+        self._recoveryTimer.start(delay)
+
+    def _retryPlayback(self):
+        if not self._mayRecover():
+            return
+        action, self._recoveryAction = self._recoveryAction, ""
+        # Renew signed addresses after a minute. Access failures get fresh API
+        # results immediately; a codec failure instead tries another stream type.
+        if (action == "candidates" and self._recoveryKind != "access"
+                and time.monotonic() - self._streamFetchedAt < 60
+                and self._tryPlayNextStreamCandidate()):
+            return
+        actual = self._currentCandidate.quality if self._currentCandidate is not None else None
+        current = min(self._streamQuality, actual) if actual is not None and self._streamQuality > 0 else self._streamQuality
+        lower = self._nextLowerQuality(current)
+        if self.retryTimes >= 4 and lower != current:
+            self._streamQuality = lower
+            self._setConnectionMessage("网络不稳定，正在尝试较低画质")
+        self._needsStream = True
+        self.setTitle()
+
+    def _pollRoomInfo(self):
+        if self._mayRecover() and not self._recoveryTimer.isActive():
+            self.setTitle()
+
+    def _onStreamFailure(self, failure):
+        if (self._shuttingDown or failure.request_id != self.getMediaURL._request_id
+                or failure.room_id != str(self.roomID) or failure.requested_quality != self._streamQuality):
+            return
+        self._needsStream = True
+        if failure.offline:
+            self._setRoomOffline()
+        else:
+            self._scheduleRecovery()
+
+    def _nextLowerQuality(self, current):
+        return lower_quality(current, self._acceptedQualities)
 
     def refreshTimeStamp(self):
         if self.liveStartTime:
@@ -803,33 +952,50 @@ class VideoWidget(FramelessWindowBase, QFrame):
             m, s = divmod(m, 60)
             self.timestampLabel.setText("%01d:%02d:%02d" % (h, m, s))
 
-    def _tryPlayNextStreamCandidate(self, max_tries=2):
-        if not self._mpv or self._stream_candidate_index + 1 >= len(self._stream_candidates):
+    def _playStreamCandidate(self, index):
+        if not self._mpv or not 0 <= index < len(self._stream_candidates):
             return False
-        tried = 0
-        while self._stream_candidate_index + 1 < len(self._stream_candidates) and tried < max_tries:
-            self._stream_candidate_index += 1
-            next_url = self._stream_candidates[self._stream_candidate_index]
-            tried += 1
-            if not is_valid_stream_url(next_url):
-                logging.warning(f"{self.name_str} 跳过无效流地址: {next_url}")
-                continue
-            try:
-                self._stream_url = next_url
-                self.cacheName = next_url
-                self._mpv.play(next_url)
-                self._applyVolume()
-                self.retryTimes = 0
-                self._idleStreak = 0
-                self.videoFrame.setPlaybackActive(True)
-                self._updateTitleLabels()  # 更新 CDN 提示
-                self.getMediaURL.markCdnGood(next_url)
-                if self._stream_candidate_index > 0:
-                    logging.warning(f"{self.name_str} 切换到备用流 #{self._stream_candidate_index + 1}")
+        candidate = self._stream_candidates[index]
+        if not is_valid_stream_url(candidate.url):
+            return False
+        self._stream_candidate_index = index
+        self._currentEntryId = None
+        self._attemptedUrls.add(candidate.url)
+        try:
+            # Apply intent before loadfile: a late audio result must not play a
+            # brief burst before pause/track selection reaches the new file.
+            self._mpv.pause = self.userPause or self._playbackSuspended
+            self._mpv.vid = "no" if self.quality < 0 else "auto"
+            loaded = self._mpv.command("loadfile", candidate.url, "replace")
+            if isinstance(loaded, dict):
+                self._currentEntryId = loaded.get("playlist_entry_id")
+            self._currentCandidate = candidate
+            self._applyVolume()
+            self._stream_url = self.cacheName = candidate.url
+            self._loadedQuality = self._streamQuality
+            self._ended = False
+            self._recoveryAction = ""
+            self._playbackHealth.reset(time.monotonic(), self.videoFrame.videoFrameSerial)
+            self.videoFrame.setPlaybackActive(True)
+            self._needsStream = False
+            self._recoveryTimer.stop()
+            self.checkPlaying.start(1000)
+            self.refreshTimeStampTimer.start()
+            self.play.setIcon(Icon(FluentIcon.PLAY if self._mpv.pause else FluentIcon.PAUSE))
+            self._setConnectionMessage("已暂停" if self._mpv.pause else "正在缓冲…")
+            return True
+        except Exception as error:
+            self._streamHistory.mark_failed(candidate, "unknown")
+            logging.warning("%s CDN %s 加载失败: %s", self.name_str,
+                            candidate.host, type(error).__name__)
+            return False
+
+    def _tryPlayNextStreamCandidate(self, max_tries=1):
+        candidates = self._streamHistory.rank(self._stream_candidates, self._streamQuality,
+                                             exclude_urls=self._attemptedUrls)
+        for candidate in candidates[:max_tries]:
+            if self._playStreamCandidate(self._stream_candidates.index(candidate)):
                 return True
-            except Exception:
-                logging.exception(f"{self.name_str} 备用流切换失败")
-        self.videoFrame.setPlaybackActive(False)
         return False
 
     # ==== 弹幕机设置 ====
@@ -900,22 +1066,32 @@ class VideoWidget(FramelessWindowBase, QFrame):
         return QFrame.nativeEvent(self, eventType, message)
 
     def resizeEvent(self, QEvent):
-        try:
-            if self.top and hasattr(self, "titleBar"):
-                super().resizeEvent(QEvent)  # 悬浮窗标题栏跟随宽度
-            self.titleLabel.hide() if self.width() < 350 else self.titleLabel.show()
-            self.play.hide() if self.width() < 300 else self.play.show()
-            self.danmuButton.show()
-            self.slider.hide() if self.width() < 200 else self.slider.show()
-            # 轻量操作即时执行；重操作合并到防抖回调
-            if self.textBrowser is not None:
-                self.moveTextBrowser()
-                if not self.moveTimer.isActive():
-                    self.moveTimer.start()
-            if not self._resize_debounce.isActive():
-                self._resize_debounce.start()
-        except Exception:
-            pass
+        if self.top and hasattr(self, "titleBar"):
+            super().resizeEvent(QEvent)
+        else:
+            QFrame.resizeEvent(self, QEvent)
+        if not hasattr(self, "_resize_debounce"):
+            return  # Qt can resize during construction, before controls exist.
+        self._updateControlLayout()
+        if self.textBrowser is not None:
+            self.moveTextBrowser()
+            if not self.moveTimer.isActive():
+                self.moveTimer.start()
+        if not self._resize_debounce.isActive():
+            self._resize_debounce.start()
+
+    def _updateControlLayout(self):
+        width = self.width()
+        self.titleLabel.setVisible(width >= 520)
+        self.timestampLabel.setVisible(width >= 420)
+        self.slider.setVisible(width >= 340)
+        self.danmuDensityLabel.setVisible(width >= 380)
+        self.reload.setVisible(width >= 230)
+        self.stop.setVisible(width >= 190)
+        # Core playback, mute and danmaku controls stay reachable in small tiles.
+        self.play.show()
+        self.volumeButton.show()
+        self.danmuButton.show()
 
     def _onResizeDebounced(self):
         """resize 停止后应用弹幕设置（防抖）"""
@@ -970,8 +1146,9 @@ class VideoWidget(FramelessWindowBase, QFrame):
     def _showControls(self, keep_ms=0):
         if keep_ms > 0:
             self._controls_keep_until = max(self._controls_keep_until, time.monotonic() + keep_ms / 1000.0)
-        self.topLabel.show()
-        self.frame.show()
+        self._updateControlLayout()
+        self._title_transition.setVisible(True)
+        self._controls_transition.setVisible(True)
 
     def _hideControlsIfNeeded(self):
         if QApplication.mouseButtons() != Qt.NoButton:
@@ -984,8 +1161,8 @@ class VideoWidget(FramelessWindowBase, QFrame):
             self._controls_hide_timer.start(remaining_ms)
             return
         self.hoverToken = False
-        self.topLabel.hide()
-        self.frame.hide()
+        self._title_transition.setVisible(False)
+        self._controls_transition.setVisible(False)
 
     def _onControlInteracted(self):
         self.hoverToken = True
@@ -1016,35 +1193,56 @@ class VideoWidget(FramelessWindowBase, QFrame):
         if self.top or self.roomID in ("0", ""):
             return
         drag = QDrag(self)
-        mimeData = QMimeData()
-        mimeData.setText("exchange:%s:%s" % (self.id, self.roomID))
-        drag.setMimeData(mimeData)
-        drag.exec()
+        mime_data = QMimeData()
+        set_player_payload(mime_data, self.id, self.roomID)
+        drag.setMimeData(mime_data)
+        drag.exec(Qt.MoveAction)
 
-    def dragEnterEvent(self, QDragEnterEvent):
-        QDragEnterEvent.accept()
+    def dragEnterEvent(self, event):
+        room_payload = decode_payload(event.mimeData(), ROOM_MIME)
+        player_payload = decode_payload(event.mimeData(), PLAYER_MIME)
+        if room_payload is None and player_payload is None:
+            event.ignore()
+            return
+        self.dropHintLabel.show()
+        event.acceptProposedAction()
 
-    def dropEvent(self, QDropEvent):
-        if QDropEvent.mimeData().hasText():
-            text = QDropEvent.mimeData().text()
-            if "roomID" in text:
-                parts = text.split(":")
-                room_id = parts[1] if len(parts) > 1 else ""
-                if room_id in ("", "0"):  # 空房号拖拽（异常数据）直接忽略
-                    return
-                self.stopDanmuMessage()
-                self.roomID = room_id
-                self.addMedia.emit([self.id, self.roomID])
-                self.mediaReload()
-            elif "exchange" in text:
-                parts = text.split(":")
-                if len(parts) < 3:  # 数据格式异常
-                    return
-                fromID, fromRoomID = parts[1:3]
-                fromID = int(fromID)
-                # 空窗口（无房间）不参与交换：会清空目标窗口的房间记录
-                if fromID != self.id and fromRoomID not in ("", "0"):
-                    self.exchangeMedia.emit([fromID, fromRoomID, self.id, self.roomID])
+    def dragLeaveEvent(self, event):
+        self.dropHintLabel.hide()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.dropHintLabel.hide()
+        room_payload = decode_payload(event.mimeData(), ROOM_MIME)
+        if room_payload is not None:
+            room_id = str(room_payload.get("room_id", ""))
+            if room_id in ("", "0"):
+                event.ignore()
+                return
+            self.stopDanmuMessage()
+            self.roomID = room_id
+            self.addMedia.emit([self.id, self.roomID])
+            self.mediaReload()
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+            return
+
+        player_payload = decode_payload(event.mimeData(), PLAYER_MIME)
+        if player_payload is None:
+            event.ignore()
+            return
+        try:
+            from_id = int(player_payload.get("source_id"))
+        except (TypeError, ValueError):
+            event.ignore()
+            return
+        from_room_id = str(player_payload.get("room_id", ""))
+        if from_id != self.id and from_room_id not in ("", "0"):
+            self.exchangeMedia.emit([from_id, from_room_id, self.id, self.roomID])
+            event.setDropAction(Qt.MoveAction)
+            event.accept()
+            return
+        event.ignore()
 
     def rightMouseClicked(self, event):
         # RoundMenu.exec 非阻塞，菜单项通过 triggered 信号处理
@@ -1056,9 +1254,9 @@ class VideoWidget(FramelessWindowBase, QFrame):
             else None
         )
         chooseQuality = menu.addMenu("选择画质 ►")
-        quality_items = {"原画": 10000, "蓝光": 400, "超清": 250, "流畅": 80, "仅播声音": -1}
-        for text, q in quality_items.items():
-            act = chooseQuality.addAction(text)
+        quality_items = self._acceptedQualities or (10000, 400, 250, 150, 80)
+        for q in (*quality_items, -1):
+            act = chooseQuality.addAction(self._qualityName(q))
             if self.quality == q:
                 act.setIcon(Icon(FluentIcon.ACCEPT))
             act.triggered.connect(lambda checked=False, q=q: self._menuSetQuality(q))
@@ -1069,8 +1267,19 @@ class VideoWidget(FramelessWindowBase, QFrame):
                 action.setIcon(Icon(FluentIcon.ACCEPT))
             action.triggered.connect(lambda checked=False, a=amp_val: self._menuSetAmplify(a))
 
-        switchCdn = menu.addAction("切换 CDN 节点")
+        cdn_menu = menu.addMenu("播放线路 / CDN")
+        switchCdn = cdn_menu.addAction("自动尝试下一条线路")
         switchCdn.triggered.connect(self._menuSwitchCdn)
+        refreshCdn = cdn_menu.addAction("重新获取可用线路")
+        refreshCdn.triggered.connect(self._refreshStreamAddresses)
+        if self._stream_candidates:
+            cdn_menu.addSeparator()
+        for index, candidate in enumerate(self._stream_candidates):
+            kind = self._streamDescription(candidate)
+            action = cdn_menu.addAction(f"{index + 1}. {candidate.host} · {kind}")
+            if index == self._stream_candidate_index:
+                action.setIcon(Icon(FluentIcon.ACCEPT))
+            action.triggered.connect(lambda checked=False, i=index: self._menuSelectCdn(i))
 
         if not self.top:
             popWindow = menu.addAction("悬浮窗播放")
@@ -1100,8 +1309,33 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.amplifyChanged.emit([self.id, amp_val])
 
     def _menuSwitchCdn(self):
-        if self._stream_candidates and len(self._stream_candidates) > 1:
-            self._tryPlayNextStreamCandidate(max_tries=1)
+        if self._stream_candidates and time.monotonic() - self._streamFetchedAt < 60:
+            next_index = (self._stream_candidate_index + 1) % len(self._stream_candidates)
+            self._streamHistory.prefer(self._stream_candidates[next_index])
+            self._attemptedUrls.clear()
+            if self._playStreamCandidate(next_index):
+                return
+        self._refreshStreamAddresses()
+
+    def _menuSelectCdn(self, index):
+        if not 0 <= index < len(self._stream_candidates):
+            return
+        self._streamHistory.prefer(self._stream_candidates[index])
+        self._attemptedUrls.clear()
+        if time.monotonic() - self._streamFetchedAt >= 60:
+            self._refreshStreamAddresses()
+            return
+        if not self._playStreamCandidate(index):
+            self._scheduleRecovery()
+
+    def _refreshStreamAddresses(self):
+        if self.roomID in ("", "0") or self._shuttingDown:
+            return
+        self._needsStream = True
+        self._recoveryTimer.stop()
+        self._recoveryAction = ""
+        self.getMediaURL.invalidate()
+        self._startStreamFetch()
 
     def _menuPopWindow(self):
         self.popWindow.emit([self.id, self.roomID, self.quality, False, self.startWithDanmu])
@@ -1162,47 +1396,41 @@ class VideoWidget(FramelessWindowBase, QFrame):
     # ==== 播放控制 ====
 
     def mediaPlay(self, force=0, stopDownload=False, setUserPause=False):
-        if force == 1:  # 暂停
-            if self._mpv:
-                try:
-                    self._mpv.pause = True
-                except Exception:
-                    pass
-            if setUserPause:
-                self.userPause = True
-            self.play.setIcon(Icon(FluentIcon.PLAY))
-        elif force == 2:  # 播放
-            if self._mpv:
-                try:
-                    self._mpv.pause = False
-                except Exception:
-                    pass
-            if setUserPause:
-                self.userPause = False
-            self.play.setIcon(Icon(FluentIcon.PAUSE))
-        else:  # 切换
-            is_paused = True
-            if self._mpv:
-                try:
-                    is_paused = self._mpv.pause
-                except Exception:
-                    is_paused = True
-            if not is_paused:
-                if self._mpv:
-                    try:
-                        self._mpv.pause = True
-                    except Exception:
-                        pass
-                self.userPause = True
-                self.play.setIcon(Icon(FluentIcon.PLAY))
+        if force == 0:
+            paused = not (self.userPause or self._playbackSuspended)
+            self.userPause = paused
+            self._playbackSuspended = False
+        elif setUserPause:
+            self.userPause = force == 1
+            paused = self.userPause or self._playbackSuspended
+        else:
+            self._playbackSuspended = force == 1
+            paused = self.userPause or self._playbackSuspended
+        if self._mpv:
+            try:
+                self._mpv.pause = paused
+            except Exception as error:
+                logging.warning("%s 暂停状态更新失败: %s", self.name_str, type(error).__name__)
+        self._playbackHealth.reset(time.monotonic(), self.videoFrame.videoFrameSerial)
+        self.play.setIcon(Icon(FluentIcon.PLAY if paused else FluentIcon.PAUSE))
+        if paused:
+            self._recoveryTimer.stop()
+            self._setConnectionMessage("已暂停")
+        elif self.roomID not in ("", "0"):
+            self._setConnectionMessage("正在继续播放…")
+            if self.quality != self._qualityPreference:
+                self._qualityPreference = self._streamQuality = self.quality
+                self._needsStream = True
+                self._recoveryAction = ""
+                self.getMediaURL.invalidate()
+            if self._needsStream or not self._stream_url:
+                self._needsStream = True
+                if self._recoveryAction:
+                    self._recoveryTimer.start(retry_delay_ms(self.retryTimes, self.id))
+                else:
+                    self.setTitle()
             else:
-                if self._mpv:
-                    try:
-                        self._mpv.pause = False
-                    except Exception:
-                        pass
-                self.userPause = False
-                self.play.setIcon(Icon(FluentIcon.PAUSE))
+                self.checkPlaying.start(1000)
         if stopDownload:
             self.checkPlaying.stop()
 
@@ -1224,13 +1452,37 @@ class VideoWidget(FramelessWindowBase, QFrame):
             self.mutedChanged.emit([self.id, self.muted])
 
     def mediaReload(self):
+        if self._shuttingDown:
+            return
         self.checkPlaying.stop()
+        self._recoveryTimer.stop()
+        self._recoveryAction = ""
+        self.getMediaURL.invalidate()
+        self.fetchRoomInfo.invalidate()
+        self._streamFetchPending = False
+        self._roomInfoPending = False
+        self.retryTimes = 0
+        self._streamQuality = self.quality
+        self._qualityPreference = self.quality
+        self._needsStream = True
         current_room_id = str(self.roomID)
         if current_room_id != self._danmakuHistoryRoomId:
             self.danmakuModel.clear()
             self._danmakuHistoryRoomId = current_room_id
-        if self.roomID != "0":
+            self._stream_url = self.cacheName = ""
+            self._stream_candidates.clear()
+            self._streamHistory.clear()
+            self._currentCandidate = self._currentEntryId = None
+            self._acceptedQualities = ()
+            self._attemptedUrls.clear()
+            self._stream_candidate_index = -1
+            self.userPause = False
+            self._playbackSuspended = False
+            self.liveStatus = 0
             self.playerRestart()
+        if self.roomID != "0":
+            self._roomPollTimer.start()
+            self._setConnectionMessage("正在获取直播信息…")
             self.setTitle()  # 异步获取房间信息，播放在 _onRoomInfo 回调中触发
         else:
             self.mediaStop()
@@ -1239,6 +1491,20 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.mediaStop()
 
     def mediaStop(self, deleteMedia=True):
+        self._recoveryTimer.stop()
+        self._recoveryAction = ""
+        self._roomPollTimer.stop()
+        self.getMediaURL.invalidate()
+        self.fetchRoomInfo.invalidate()
+        self._streamFetchPending = self._roomInfoPending = self._needsStream = False
+        self._stream_url = self.cacheName = ""
+        self._stream_candidates.clear()
+        self._streamHistory.clear()
+        self._currentCandidate = self._currentEntryId = None
+        self._acceptedQualities = ()
+        self._attemptedUrls.clear()
+        self._stream_candidate_index = -1
+        self.userPause = self._playbackSuspended = False
         self.oldTitle, self.oldUname = "", ""
         self.roomID = "0"
         self._updateEmptyState()
@@ -1298,6 +1564,20 @@ class VideoWidget(FramelessWindowBase, QFrame):
         else:
             self._startDanmuConnection()
 
+    def _onDanmuStateChanged(self, state):
+        if (
+            state.room_id != str(self.roomID)
+            or state.connection_id != self._activeDanmuConnectionId
+        ):
+            return
+        self._danmuConnectionState = state
+        if self.textBrowser is not None:
+            self.textBrowser.setConnectionState(state)
+
+    def _onDanmuHistoryLoaded(self, count):
+        if count:
+            logging.info("%s 合流最近 %d 条历史弹幕", self.name_str, count)
+
     def _onDanmuFinished(self):
         """弹幕线程结束回调 — 处理待重启请求。"""
         if self._danmuPendingRestart:
@@ -1308,88 +1588,40 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self._restartDanmu()
 
     def setMedia(self, result):
-        """接收直播流 - MPV 播放 URL 入口。"""
-        # 停止后迟到的流地址直接丢弃：mediaStop 置 roomID="0" 且 recordToken=False。
-        if self.roomID == "0" or not self.getMediaURL.recordToken:
-            logging.info("%s 已停止，忽略迟到的流地址", self.name_str)
+        """Accept only the current request; loading a URL is not playback success."""
+        if self._shuttingDown or self.roomID == "0" or not self.getMediaURL.recordToken:
             return
-
-        if isinstance(result, StreamResult):
-            request_id = result.request_id
-            request_room_id = result.room_id
-            request_quality = result.quality
-            stream_candidates = result.urls
-        else:
-            # 兼容测试和旧调用点直接传 URL / URL 列表。
-            request_id = self.getMediaURL._request_id
-            request_room_id = str(self.roomID)
-            request_quality = self.quality
-            stream_candidates = result if isinstance(result, (list, tuple)) else [result]
-
-        is_stale = (
-            request_id != self.getMediaURL._request_id
-            or request_room_id != str(self.roomID)
-            or request_quality != self.quality
-        )
-        if is_stale:
-            logging.warning(
-                "%s 收到过期流地址 (req=%s/%s/%s cur=%s/%s/%s)，丢弃并重新取流",
-                self.name_str,
-                request_id,
-                request_room_id,
-                request_quality,
-                self.getMediaURL._request_id,
-                self.roomID,
-                self.quality,
-            )
-            if request_id == self.getMediaURL._request_id:
-                self._restartStreamFetch()
+        if not isinstance(result, StreamResult):
             return
-        self._stream_candidates = [
-            stream.strip()
-            for stream in stream_candidates
-            if isinstance(stream, str) and is_valid_stream_url(stream.strip())
-        ]
+        if (result.request_id != self.getMediaURL._request_id
+                or result.room_id != str(self.roomID) or result.requested_quality != self._streamQuality):
+            return
+        self._stream_candidates = self._streamHistory.rank(result.candidates, self._streamQuality)
+        self._acceptedQualities = tuple(sorted({quality for candidate in self._stream_candidates
+                                               for quality in candidate.accepted_qualities}, reverse=True))
+        self._attemptedUrls.clear()
         self._stream_candidate_index = -1
+        self._streamFetchedAt = time.monotonic()
         if not self._stream_candidates:
-            logging.error("%s 未获取到可播放的流地址", self.name_str)
-            self.videoFrame.setPlaybackActive(False)
-            self.play.setIcon(Icon(FluentIcon.PLAY))
-            self.checkPlaying.stop()
-            self.refreshTimeStampTimer.stop()
+            self._scheduleRecovery()
             return
-
         self._init_mpv()
         if not self._mpv:
-            logging.error(f"{self.name_str} MPV 播放器未初始化或加载失败")
-            self.videoFrame.setPlaybackActive(False)
-            self.play.setIcon(Icon(FluentIcon.PLAY))
+            self._setConnectionMessage("播放器启动失败，请检查 libmpv 安装")
             self.checkPlaying.stop()
-            self.refreshTimeStampTimer.stop()
             return
-
-        self.retryTimes = 0
-        self._stream_url = self._stream_candidates[0]
-        self.cacheName = self._stream_url
-        self.play.setIcon(Icon(FluentIcon.PAUSE))
-        self.scrollingDanmaku.reset()
-
         if not self._tryPlayNextStreamCandidate():
-            self.videoFrame.setPlaybackActive(False)
-            self.play.setIcon(Icon(FluentIcon.PLAY))
-            self.checkPlaying.stop()
-            self.refreshTimeStampTimer.stop()
+            self._scheduleRecovery(use_candidates=True)
             return
-
-        self.checkPlaying.start(3000)
-        self.refreshTimeStampTimer.start()
-
         if self.startWithDanmu:
-            self._restartDanmu()
+            if not self.danmu.isRunning() or str(self.danmu.roomID) != str(self.roomID):
+                self._restartDanmu()
             self.showTextBrowser()
 
     def playerRestart(self):
         """重置播放器"""
+        self._currentEntryId = None
+        self._ended = False
         if self._mpv:
             try:
                 self._mpv.stop()
@@ -1397,7 +1629,7 @@ class VideoWidget(FramelessWindowBase, QFrame):
                 pass
         self.videoFrame.setPlaybackActive(False)
 
-    def shutdown(self, skip_mpv=False):
+    def shutdown(self, skip_mpv=False, wait_timeout=500):
         """退出前清理。
 
         skip_mpv=True：跳过 MPV 的 free/terminate —— Windows 上 libmpv 的
@@ -1406,11 +1638,24 @@ class VideoWidget(FramelessWindowBase, QFrame):
         入口已在 closeEvent 后 TerminateProcess
         硬退出，由 OS 直接回收进程，无需（也不能安全地）同步销毁 MPV。
         """
+        self._shuttingDown = True
+        self._recoveryTimer.stop()
+        self._recoveryAction = ""
+        self._roomPollTimer.stop()
+        self.getMediaURL.invalidate()
+        self.fetchRoomInfo.invalidate()
+        self._streamFetchPending = self._roomInfoPending = False
         try:
             self.checkPlaying.stop()
             self.refreshTimeStampTimer.stop()
             self._danmuDensityTimer.stop()
             self.stopDanmu()
+            # 关闭前给网络线程一个有限退出窗口，避免 Qt/Python 收尾时仍有
+            # 活跃线程访问已销毁的播放器对象。
+            if wait_timeout:
+                for worker in (self.danmu, self.fetchRoomInfo, self.getMediaURL):
+                    if worker.isRunning():
+                        worker.wait(wait_timeout)
             if not skip_mpv:
                 self.playerFree()
             logging.info("%s 已停止%s", self.name_str, "（跳过 MPV 销毁）" if skip_mpv else "")
@@ -1429,6 +1674,10 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.scrollingDanmaku.cleanup_file()
         self.videoFrame.setPlaybackActive(False)
         if self._mpv:
+            self._currentEntryId = None
+            if self._mpvCallbackRegistered:
+                self._mpv.unregister_event_callback(self._onMpvEvent)
+                self._mpvCallbackRegistered = False
             # 先停止播放：mpv_render_context_free / mpv_terminate_destroy
             # 在播放中销毁会与活跃的事件线程竞争，触发原生访问冲突。
             try:
@@ -1444,6 +1693,8 @@ class VideoWidget(FramelessWindowBase, QFrame):
 
     def setTitle(self):
         """异步获取房间信息（不阻塞主线程）"""
+        if self._shuttingDown:
+            return
         self._updateEmptyState()
         if self.title != "未定义的直播间":
             self.oldTitle = self.title
@@ -1465,59 +1716,93 @@ class VideoWidget(FramelessWindowBase, QFrame):
         """房间信息线程结束 — 若期间切换过房间，补发一次新房间的请求"""
         if self._roomInfoPending:
             self._roomInfoPending = False
-            if self.roomID != "0":
+            if not self._shuttingDown and self.roomID != "0":
                 self.fetchRoomInfo.setConfig(self.roomID, self.sessionData)
                 self.fetchRoomInfo.start()
 
     def _onRoomInfo(self, result):
-        """房间信息回调（主线程执行）- 获取到房间信息后自动触发播放"""
-        # 确保结果与当前房间匹配
-        if str(result.get("roomID", "")) != str(self.roomID):
+        if (self._shuttingDown or str(result.get("roomID", "")) != str(self.roomID)
+                or result.get("request_id", self.fetchRoomInfo._request_id) != self.fetchRoomInfo._request_id):
             return
-        self.title = result.get("title", "获取信息失败")
-        self.uname = result.get("uname", "房号: %s" % self.roomID)
-        self.liveStatus = result.get("live_status", 0)
-        live_time = result.get("live_time", "")
-        if live_time:
-            try:
-                self.liveStartTime = time.mktime(datetime.strptime(live_time, "%Y-%m-%d %H:%M:%S").timetuple())
-            except (ValueError, OSError):
-                self.liveStartTime = 0
-        else:
+        if result.get("error") or result.get("live_status") not in (0, 1, 2):
+            # A metadata failure says nothing about an already-playing stream.
+            if self._needsStream or not self._stream_url:
+                self._scheduleRecovery()
+            return
+        self.title = result.get("title", self.title)
+        self.uname = result.get("uname", self.uname)
+        self.liveStatus = result["live_status"]
+        try:
+            self.liveStartTime = time.mktime(datetime.strptime(
+                result.get("live_time", ""), "%Y-%m-%d %H:%M:%S").timetuple())
+        except (ValueError, TypeError, OSError):
             self.liveStartTime = 0
-        if self.liveStatus != 1 and self.uname and not self.uname.startswith("（未开播）"):
-            self.uname = "（未开播）" + self.uname
         self._updateTitleLabels()
-        # 直播中则自动开始播放
-        if self.liveStatus == 1 and self.roomID != "0":
-            self._startStreamFetch()
+        if self.liveStatus == 1:
+            if (self._mayRecover() and not self._recoveryTimer.isActive()
+                    and (self._needsStream or not self._stream_url)):
+                self._startStreamFetch()
         else:
-            self.videoFrame.setPlaybackActive(False)
-            self.play.setIcon(Icon(FluentIcon.PLAY))
-            self.checkPlaying.stop()
-            self.refreshTimeStampTimer.stop()
-            self.timestampLabel.setText("0:00:00")
+            self._setRoomOffline()
+
+    def _setRoomOffline(self):
+        self.liveStatus = 0
+        self.retryTimes = 0
+        self._streamQuality = self.quality
+        self.getMediaURL.invalidate()
+        self._streamFetchPending = False
+        self._recoveryTimer.stop()
+        self._recoveryAction = ""
+        self.checkPlaying.stop()
+        self.refreshTimeStampTimer.stop()
+        self._needsStream = True
+        self._stream_url = self.cacheName = ""
+        self._stream_candidates.clear()
+        self._currentCandidate = self._currentEntryId = None
+        self._attemptedUrls.clear()
+        self._stream_candidate_index = -1
+        # Stop the core as well as the picture; otherwise audio can continue.
+        self.playerRestart()
+        self.play.setIcon(Icon(FluentIcon.PLAY))
+        self.timestampLabel.setText("0:00:00")
+        self._setConnectionMessage("主播还未开播，开播后会自动连接")
+        if not self._shuttingDown:
+            self._roomPollTimer.start()
 
     def _startStreamFetch(self):
-        """启动取流线程；若线程正在运行则标记待处理，结束后补发。"""
+        if self._shuttingDown or self.roomID in ("", "0"):
+            return
         if self.getMediaURL.isRunning():
-            # 保留运行中请求的配置，避免旧响应被错误标记成新房间或新画质。
             self._streamFetchPending = True
         else:
-            self.getMediaURL.setConfig(self.roomID, self.quality, self.sessionData, self.credential)
+            self._needsStream = False
+            self.getMediaURL.setConfig(self.roomID, self._streamQuality, self.sessionData, self.credential)
             self.getMediaURL.start()
 
     def _onStreamFetchFinished(self):
-        """取流线程结束 — 若期间切换过房间/画质，补发一次新请求"""
         if self._streamFetchPending:
             self._streamFetchPending = False
-            if self.liveStatus == 1 and self.roomID != "0":
+            if self.liveStatus == 1 and self._mayRecover():
                 self._startStreamFetch()
 
     def _restartStreamFetch(self):
-        """收到过期流地址时重新发起取流"""
-        if self.liveStatus == 1 and self.roomID != "0":
+        if self.liveStatus == 1 and self._mayRecover():
             self._startStreamFetch()
+
+    @staticmethod
+    def _qualityName(quality):
+        return {30000: "杜比", 20000: "4K", 10000: "原画", 400: "蓝光", 250: "超清",
+                150: "高清", 80: "流畅", -1: "仅播声音", None: "未知画质"}.get(quality, str(quality))
+
+    @staticmethod
+    def _streamDescription(candidate):
+        protocol = {"http_stream": "HTTP", "http_hls": "HLS"}.get(candidate.protocol, "流")
+        if candidate.audio_only:
+            codec = {"mp4a.40.2": "AAC", "mp4a.40.5": "AAC", "aac": "AAC"}.get(
+                candidate.audio_codec, "音频")
+        else:
+            codec = candidate.codec.upper() or "自动编码"
+        return f"{protocol}/{candidate.format.upper() or '自动封装'} · {codec}"
 
     def _updateTitleLabels(self):
         """更新标题和标签文字"""
@@ -1535,7 +1820,14 @@ class VideoWidget(FramelessWindowBase, QFrame):
         self.topLabel.setText(("    窗口%s  %s%s" % (self.id + 1, self.title, cdn_info))[:50])
         self.titleLabel.setText(self.uname)
         if cdn_info:
-            self.titleLabel.setToolTip(f"CDN: {urlparse(self._stream_url).hostname}")
+            candidate = self._currentCandidate
+            if candidate is not None:
+                actual = ("纯音频流" if candidate.audio_only else "混合流，仅播放声音") if self.quality < 0 else self._qualityName(candidate.quality)
+                quality_info = f"当前：{actual} · {self._streamDescription(candidate)}"
+            else:
+                quality_info = "当前：正在连接"
+            quality_info += f"\n画质偏好：{self._qualityName(self.quality)}"
+            self.titleLabel.setToolTip(f"CDN: {urlparse(self._stream_url).hostname}\n{quality_info}\n{self._connectionMessage}")
         else:
             self.titleLabel.setToolTip(self.uname)
 

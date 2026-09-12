@@ -8,7 +8,7 @@ def test_embedded_mpv_disables_all_builtin_scripts(monkeypatch):
     from app.ui import video_widget
 
     captured = {}
-    player = object()
+    player = SimpleNamespace(observe_property=lambda *args: None, register_event_callback=lambda *args: None)
 
     class FakeMpvModule:
         @staticmethod
@@ -20,10 +20,13 @@ def test_embedded_mpv_disables_all_builtin_scripts(monkeypatch):
     widget = SimpleNamespace(
         _mpv=None,
         hardwareDecode=False,
+        audioChannel=0,
         name_str="test-player",
         volume=40,
         videoFrame=SimpleNamespace(setPlayer=assigned_players.append),
         applyDanmuSettings=lambda: None,
+        _onHardwareDecodeChanged=lambda *args: None,
+        _onMpvEvent=lambda *args: None,
     )
     monkeypatch.setattr(video_widget, "load_mpv_module", lambda: FakeMpvModule)
 

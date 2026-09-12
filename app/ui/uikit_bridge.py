@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """qfluentwidgets_pro 集成桥 — 主题与取色工具
 
-组件库为 qfluentwidgets_pro（PySide6-Fluent-Widgets-Pro，Fluent Design，
-含原版 Pro 组件复现）。业务代码直接使用 qfluentwidgets 组件；本模块仅
+组件库为仓库内的 qfluentwidgets_pro 社区 fork，含 Pro 组件实现。
+应用直接使用该 fork 的组件；本模块仅
 提供主题与自绘控件取色工具：
 
 - init_uikit(): 设置 Fluent 明暗主题（setTheme）。
@@ -44,7 +44,7 @@ __all__ = [
 _current_dark = True
 _current_accent = "blue"
 
-#: 基础令牌表（自 InstructionX_UIKit tokens 迁移，供自绘控件取色）
+#: 自绘控件的应用主题颜色。
 _DARK = {
     "color.bg.base": "#17181B",
     "color.bg.subtle": "#1C1E22",

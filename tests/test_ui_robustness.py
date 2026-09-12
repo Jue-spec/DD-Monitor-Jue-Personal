@@ -47,25 +47,35 @@ def test_invalid_player_layouts_are_rejected_as_a_whole(invalid_layout):
     assert MainWindow._normaliseLayoutConfig(invalid_layout) == []
 
 
-def test_cover_card_rounding_and_empty_text_are_safe(qapp):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_cover_card_rounding_and_empty_text_are_safe(qapp, pinned):
     """新直播卡片使用抗锯齿圆角，空标题和空封面均可安全绘制。"""
-    from PySide6.QtGui import QImage, QPixmap
+    from PySide6.QtGui import QImage, QPainter, QPixmap
     from app.ui.liver_select import CoverLabel
 
-    card = CoverLabel("1")
+    card = CoverLabel("1", pinned)
     card._setTitleText("")
     card.updateKeyFrame(QPixmap())
     card.updateProfile(QImage())
+    # Call the paint body directly so an SVG type error is a test failure,
+    # rather than an exception swallowed by the Qt virtual-method boundary.
+    image = QImage(card.size(), QImage.Format_ARGB32_Premultiplied)
+    image.fill(0)
+    painter = QPainter(image)
+    try:
+        card._paintCard(painter)
+    finally:
+        painter.end()
     card.show()
     qapp.processEvents()
     card.repaint()
     qapp.processEvents()
 
     assert card.getBorderRadius() == 8
-    assert card.titleLabel.text() == "未知主播"
+    assert card._titleText == "未知主播"
     assert card._coverPixmap.isNull()
-    assert card.titleLabel.geometry().top() >= 73
-    assert card.stateLabel.geometry().top() >= card.titleLabel.geometry().bottom()
+    assert card.size().width() == 160
+    assert card.size().height() == 90
     card.close()
 
 

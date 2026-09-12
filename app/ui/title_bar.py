@@ -17,7 +17,8 @@ import sys as _sys
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen
-from PySide6.QtWidgets import QHBoxLayout, QLabel
+from PySide6.QtWidgets import QHBoxLayout
+from qfluentwidgets_pro import CaptionLabel, ImageLabel
 
 from qfluentwidgets_pro.qframelesswindow import FramelessDialog, FramelessWindow
 from qfluentwidgets_pro.qframelesswindow.titlebar import TitleBarBase
@@ -135,14 +136,14 @@ class CloseXButton(AppTitleBarButton):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+
+    def _refreshColors(self, *args):
+        super()._refreshColors(*args)
         self.setHoverBackgroundColor(_CLOSE_HOVER)
         self.setPressedBackgroundColor(_CLOSE_PRESSED)
         self.setHoverColor(Qt.white)
         self.setPressedColor(Qt.white)
         self.setNormalColor(QColor(current_color("text.primary")))
-        theme_changed().connect(
-            lambda *_: self.setNormalColor(QColor(current_color("text.primary")))
-        )
 
     def _drawGlyph(self, painter, color):
         painter.setPen(self._pen(color))
@@ -176,9 +177,10 @@ class AppTitleBar(TitleBarBase):
         self.closeBtn.clicked.connect(self.window().close)
 
         # 窗口图标 + 标题（13px，与官方 CaptionLabel 同级）
-        self.iconLabel = QLabel(self)
+        self.iconLabel = ImageLabel(self)
+        self.iconLabel.setBorderRadius(3, 3, 3, 3)
         self.iconLabel.setFixedSize(18, 18)
-        self.titleLabel = QLabel(self)
+        self.titleLabel = CaptionLabel(self)
         self.titleLabel.setObjectName("appTitleLabel")
         self._applyTitleStyle()
         theme_changed().connect(self._applyTitleStyle)

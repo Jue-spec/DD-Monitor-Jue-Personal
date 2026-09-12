@@ -2,6 +2,7 @@
 """DanmakuSettings 数据类测试 — 序列化 / 反序列化 / 索引兼容 / 边界钳制。"""
 
 from app.danmaku.settings import DanmakuSettings
+from app.core.constants import DEFAULT_DANMU_CONFIG
 
 
 class TestFromConfigList:
@@ -31,7 +32,7 @@ class TestFromConfigList:
     def test_short_list_padded(self):
         """长度不足 9 的列表按默认值补齐"""
         s = DanmakuSettings.from_config_list([True, 50, 1])
-        assert s.vertical_index == 7  # 默认值
+        assert s.to_config_list() == [True, 50, 1, *DEFAULT_DANMU_CONFIG[3:]]
         assert s.translate_filters == "【 [ {"
         assert s.rolling_enabled is True
 
@@ -43,7 +44,7 @@ class TestFromConfigList:
         """None / 空输入应回退到默认值而不是崩溃"""
         s = DanmakuSettings.from_config_list(None)
         assert s.enabled is True
-        assert s.opacity == 50
+        assert s.to_config_list() == DEFAULT_DANMU_CONFIG
 
 
 class TestToConfigList:
@@ -54,7 +55,8 @@ class TestToConfigList:
 
     def test_roundtrip_defaults(self):
         s = DanmakuSettings()
-        assert s.to_config_list() == [True, 50, 1, 7, 0, "【 [ {", 10, 0, True]
+        assert s.to_config_list() == DEFAULT_DANMU_CONFIG
+        assert s == DanmakuSettings.from_config_list(None)
 
 
 class TestIndexCompatibility:

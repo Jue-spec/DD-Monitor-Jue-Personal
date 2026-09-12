@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from PySide6.QtWidgets import QWidget
+from PySide6.QtTest import QTest
 
 from app.danmaku.events import DanmakuEvent
 from app.ui.danmaku_workbench import DanmakuWorkbench
@@ -44,7 +45,7 @@ def test_workbench_uses_bounded_model_and_delegate(qapp):
 
     workbench.setMode("all")
     workbench.searchEdit.setText("ALICE")
-    qapp.processEvents()
+    QTest.qWait(160)  # Search commits after the typing debounce.
     assert workbench.proxyModel.rowCount() == 1
     assert workbench.proxyModel.index(0, 0).data() == "sent a gift"
 
@@ -146,22 +147,22 @@ def test_video_widget_drops_stale_and_duplicate_danmaku_events():
     assert [event.event_id for event in emitted] == ["workbench-1", "workbench-4"]
 
 
-def test_media_reload_clears_history_only_when_room_changes():
+def test_media_reload_clears_history_only_when_room_changes(qapp, monkeypatch, tmp_path):
     calls = []
-    widget = SimpleNamespace(
-        roomID="200",
-        _danmakuHistoryRoomId="100",
-        checkPlaying=SimpleNamespace(stop=lambda: calls.append("stop")),
-        danmakuModel=SimpleNamespace(clear=lambda: calls.append("clear")),
-        playerRestart=lambda: calls.append("restart"),
-        setTitle=lambda: calls.append("title"),
-        mediaStop=lambda: calls.append("media-stop"),
-    )
-
-    VideoWidget.mediaReload(widget)
-    VideoWidget.mediaReload(widget)
-
-    assert widget._danmakuHistoryRoomId == "200"
-    assert calls.count("clear") == 1
-    assert calls.count("restart") == 2
-    assert calls.count("title") == 2
+    widget = VideoWidget(0, 0, str(tmp_path), startWithDanmu=False)
+    widget.roomID = "200"
+    widget._danmakuHistoryRoomId = "100"
+    monkeypatch.setattr(widget.danmakuModel, "clear", lambda: calls.append("clear"))
+    monkeypatch.setattr(widget, "playerRestart", lambda: calls.append("restart"))
+    monkeypatch.setattr(widget, "setTitle", lambda: calls.append("title"))
+    try:
+        widget.mediaReload()
+        widget.mediaReload()
+        assert widget._danmakuHistoryRoomId == "200"
+        assert calls.count("clear") == 1
+        # Metadata/URL refresh of the same room preserves the current picture.
+        assert calls.count("restart") == 1
+        assert calls.count("title") == 2
+    finally:
+        widget.shutdown()
+        widget.deleteLater()

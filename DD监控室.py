@@ -14,8 +14,9 @@ import time
 
 # 原生崩溃诊断 — 在全部 import 之前启用
 import faulthandler
+from app.core.paths import get_application_path
 
-_logs_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+_logs_dir = os.path.join(get_application_path(), "logs")
 os.makedirs(_logs_dir, exist_ok=True)
 # 清理 7 天前的旧崩溃日志（faulthandler 每次启动都会建文件，正常退出时为空）
 try:
@@ -43,7 +44,7 @@ import threading
 from PySide6.QtWidgets import QApplication, QLabel, QProgressBar, QSplashScreen
 from PySide6.QtGui import QFont, QPixmap
 
-from app.ui.main_window import MainWindow, get_application_path
+from app.ui.main_window import MainWindow
 from app.ui.video_widget import load_mpv_module
 from app.core.app_version import DISPLAY_VERSION
 from app.core import log
@@ -122,7 +123,7 @@ if __name__ == "__main__":
     progressText.setGeometry(0, 0, 170, 20)
     splash.show()
 
-    # 预热 qfluentwidgets 字体匹配（首次 setFont ~3s，在闪屏阶段完成，
+    # 预热 qfluentwidgets_pro 字体匹配（首次 setFont ~3s，在闪屏阶段完成，
     # 避免 MainWindow 构造 16 个窗口时卡在字体初始化上；
     # 需用带文本的控件触发字体度量/匹配，裸 QWidget 无效）
     try:

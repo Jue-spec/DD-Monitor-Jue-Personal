@@ -17,9 +17,9 @@ from app.core import http_utils
 import qrcode  # requirements.txt 已强制依赖 qrcode[pil]
 from app.ui.title_bar import FluentDialog
 from PySide6.QtCore import Qt, Signal, QTimer, QThread
-from PySide6.QtGui import QPixmap, QImage, QFont
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QHBoxLayout
-from qfluentwidgets_pro import PushButton, PrimaryPushButton
+from PySide6.QtGui import QPixmap, QImage
+from PySide6.QtWidgets import QVBoxLayout, QHBoxLayout
+from qfluentwidgets_pro import BodyLabel, StrongBodyLabel, ImageLabel, PushButton, PrimaryPushButton
 
 HEADERS = {
     **http_utils.DEFAULT_HEADERS,
@@ -192,18 +192,17 @@ class LoginDialog(FluentDialog):
         lay.setSpacing(12)
         lay.setContentsMargins(24, 24, 24, 24)
 
-        tip = QLabel("使用 Bilibili 客户端扫码登录")
-        tip.setFont(QFont("微软雅黑", 11, QFont.Bold))
+        tip = StrongBodyLabel("使用 Bilibili 客户端扫码登录")
         tip.setAlignment(Qt.AlignCenter)
         lay.addWidget(tip)
 
-        self._qrLabel = QLabel()
+        self._qrLabel = ImageLabel()
         self._qrLabel.setFixedSize(240, 240)
         self._qrLabel.setAlignment(Qt.AlignCenter)
         self._qrLabel.setStyleSheet("border: 1px solid #555; border-radius: 8px; background: white;")
         lay.addWidget(self._qrLabel, alignment=Qt.AlignCenter)
 
-        self._qrStatus = QLabel("正在获取二维码...")
+        self._qrStatus = BodyLabel("正在获取二维码...")
         self._qrStatus.setAlignment(Qt.AlignCenter)
         lay.addWidget(self._qrStatus)
 

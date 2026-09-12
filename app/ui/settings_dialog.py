@@ -2,11 +2,11 @@
 """
 统一设置面板 — Fluent SettingCard 格式
 
-以 qfluentwidgets 的 SettingCard / SettingCardGroup 组织所有配置项：
+以 qfluentwidgets_pro 的 SettingCard / SettingCardGroup 组织所有配置项：
 图标 + 标题 + 说明 + 右侧控件 的行卡片格式。
 """
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from app.ui.title_bar import FluentDialog
 from PySide6.QtWidgets import (
     QWidget,
@@ -15,8 +15,10 @@ from PySide6.QtWidgets import (
     QFileDialog,
 )
 from qfluentwidgets_pro import (
+    BodyLabel,
     ComboBox,
     FluentIcon,
+    HyperlinkCard,
     LineEdit,
     PrimaryPushButton,
     PushButton,
@@ -25,10 +27,13 @@ from qfluentwidgets_pro import (
     Slider,
     SmoothScrollArea,
     SwitchButton,
-    TabWidget,
 )
+from qfluentwidgets_pro.components.navigation import TopNavigationInterface
+from qfluentwidgets_pro.components.widgets.stacked_widget import PopUpAniStackedWidget
+from qfluentwidgets_pro.components.widgets.spin_box import SpinBox
 from app.ui.uikit_bridge import ACCENT_NAMES, set_accent, set_menu_animation, set_theme
 from app.core.config_manager import MAX_WINDOWS
+from app.core.app_version import APP_NAME, DISPLAY_VERSION, RELEASE_DATE
 
 #: 配色方案显示名（与 uikit_bridge.ACCENT_NAMES 一一对应）
 _ACCENT_LABELS = {
@@ -53,6 +58,26 @@ def _setting_card(icon, title, content, widget, parent):
     return card
 
 
+def _slider_value_control(slider, suffix="%", width=46):
+    """Wrap a Fluent slider with a live value label."""
+    container = QWidget()
+    layout = QHBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+    layout.addWidget(slider)
+    value_label = BodyLabel()
+    value_label.setFixedWidth(width)
+    value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+    def update_value(value):
+        value_label.setText(f"{value}{suffix}")
+
+    slider.valueChanged.connect(update_value)
+    update_value(slider.value())
+    layout.addWidget(value_label)
+    return container
+
+
 def _scrollable_page(build_fn):
     """把标签页内容包进可滚动区域（内容超高时出现 Fluent 滚动条）。"""
     scroll = SmoothScrollArea()
@@ -63,8 +88,63 @@ def _scrollable_page(build_fn):
     return scroll
 
 
+class _SettingsNavigator(QWidget):
+    """紧凑的顶部导航 + 淡入页面容器，并保留 TabWidget 的索引调用契约。"""
+
+    def __init__(self, pages, parent=None):
+        super().__init__(parent)
+        self._stack = PopUpAniStackedWidget(self)
+        self._stack.setAnimationEnabled(True)
+        self._navigation = TopNavigationInterface(self)
+        self._keys = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addWidget(self._navigation)
+        layout.addWidget(self._stack, 1)
+        for index, (key, title, icon, page) in enumerate(pages):
+            self._keys.append(key)
+            self._stack.addWidget(page, deltaX=0, deltaY=12)
+            self._navigation.addItem(key, icon, title, onClick=lambda i=index: self.setCurrentIndex(i))
+        # 设置页栏目数量固定且很少，始终显示文字；窄窗口由 fork 的横向滚动导航承载。
+        self._navigation.expand(useAni=False)
+        self.setCurrentIndex(0)
+
+    def setCurrentIndex(self, index):
+        if 0 <= index < self._stack.count():
+            self._stack.setCurrentIndex(index, duration=160)
+            self._navigation.setCurrentItem(self._keys[index])
+
+    def setLegacyIndex(self, index):
+        """兼容旧版六页索引；新代码应使用 setCurrentIndex 或 selectSection。"""
+        self.setCurrentIndex({0: 0, 1: 1, 2: 0, 3: 2, 4: 2, 5: 3}.get(index, index))
+
+    def currentIndex(self):
+        return self._stack.currentIndex()
+
+    def setAnimationEnabled(self, enabled):
+        self._stack.setAnimationEnabled(bool(enabled))
+
+    def selectSection(self, section):
+        """按稳定语义名称切换页面，供主窗口入口复用。"""
+        section_index = {
+            "playback": 0,
+            "cache": 0,
+            "playback-cache": 0,
+            "danmaku": 1,
+            "workspace": 2,
+            "layout": 2,
+            "appearance": 2,
+            "layout-appearance": 2,
+            "about": 3,
+            "general-about": 3,
+        }.get(section)
+        if section_index is not None:
+            self.setCurrentIndex(section_index)
+
+
 class SettingsDialog(FluentDialog):
-    """统一设置对话框（Fluent SettingCard 格式，5 个标签页）"""
+    """统一设置对话框（Fluent SettingCard 格式）。"""
 
     # 应用设置后发射：主窗口据此把新配置同步到所有播放窗口（音量/弹幕等）
     applied = Signal()
@@ -79,25 +159,24 @@ class SettingsDialog(FluentDialog):
         self._settings_applied = False
         self.resize(600, 560)
 
-        tabs = TabWidget()
-        tabs.setMovable(False)
-        tabs.tabBar.setTabsClosable(False)
-        tabs.tabBar.setAddButtonVisible(False)
-        main_layout = QVBoxLayout(self)
-        main_layout.addWidget(tabs)
-
-        # 各标签页
         self._playback_tab = self._buildPlaybackTab()
-        self._danmaku_tab = self._buildDanmakuTab()
         self._cache_tab = self._buildCacheTab()
+        self._danmaku_tab = self._buildDanmakuTab()
         self._layout_tab = self._buildLayoutTab()
         self._general_tab = self._buildGeneralTab()
+        self._about_tab = self._buildAboutTab()
 
-        tabs.addTab(self._playback_tab, "播放")
-        tabs.addTab(self._danmaku_tab, "弹幕")
-        tabs.addTab(self._cache_tab, "缓存")
-        tabs.addTab(self._layout_tab, "布局")
-        tabs.addTab(self._general_tab, "通用")
+        playback_cache = self._merge_pages(self._playback_tab, self._cache_tab)
+        layout_appearance = self._merge_pages(self._layout_tab, self._general_tab)
+        tabs = _SettingsNavigator([
+            ("playback-cache", "播放与缓存", FluentIcon.VIDEO, playback_cache),
+            ("danmaku", "弹幕", FluentIcon.CHAT, self._danmaku_tab),
+            ("layout-appearance", "布局与外观", FluentIcon.BRUSH, layout_appearance),
+            ("general-about", "快捷键与关于", FluentIcon.INFO, self._about_tab),
+        ])
+        self.tabWidget = tabs
+        main_layout = QVBoxLayout(self)
+        main_layout.addWidget(tabs)
 
         # 底部按钮
         btn_layout = QHBoxLayout()
@@ -106,6 +185,24 @@ class SettingsDialog(FluentDialog):
         apply_btn.clicked.connect(self._apply)
         btn_layout.addWidget(apply_btn)
         main_layout.addLayout(btn_layout)
+
+    @staticmethod
+    def _merge_pages(*pages):
+        scroll = SmoothScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.enableTransparentBackground()
+        merged = QWidget()
+        layout = QVBoxLayout(merged)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for page in pages:
+            layout.addWidget(page)
+        layout.addStretch(1)
+        scroll.setWidget(merged)
+        return scroll
+
+    def selectSection(self, section):
+        """按名称打开设置分区，兼容主窗口的菜单/工具栏入口。"""
+        self.tabWidget.selectSection(section)
 
     # ---- 播放标签页 ----
 
@@ -129,15 +226,23 @@ class SettingsDialog(FluentDialog):
         group.addSettingCard(_setting_card(FluentIcon.SETTING, "解码方案", "硬解优先使用显卡，软解兼容性更好", self.decodeCombo, w))
 
         self.audioCombo = ComboBox()
-        self.audioCombo.addItems(["原始", "杜比"])
+        self.audioCombo.addItems(["跟随系统", "立体声"])
         current_audio = self.config.get("audioChannel", [0] * 16)[0]
         self.audioCombo.setCurrentIndex(0 if current_audio == 0 else 1)
-        group.addSettingCard(_setting_card(FluentIcon.HEADPHONE, "全局音效", "默认音频通道", self.audioCombo, w))
+        group.addSettingCard(_setting_card(FluentIcon.HEADPHONE, "输出声道", "使用系统声道布局或混合为立体声", self.audioCombo, w))
 
         self.volumeSlider = Slider(Qt.Horizontal)
         self.volumeSlider.setFixedWidth(_SLIDER_W)
         self.volumeSlider.setValue(self.config.get("globalVolume", 30))
-        group.addSettingCard(_setting_card(FluentIcon.VOLUME, "全局音量", "默认播放音量", self.volumeSlider, w))
+        group.addSettingCard(
+            _setting_card(
+                FluentIcon.VOLUME,
+                "全局音量",
+                "默认播放音量",
+                _slider_value_control(self.volumeSlider),
+                w,
+            )
+        )
 
         layout.addWidget(group)
         layout.addStretch()
@@ -162,7 +267,15 @@ class SettingsDialog(FluentDialog):
         self.browserOpacity = Slider(Qt.Horizontal)
         self.browserOpacity.setFixedWidth(_SLIDER_W)
         self.browserOpacity.setValue(danmu_cfg[1])
-        browser_group.addSettingCard(_setting_card(FluentIcon.ALBUM, "透明度", "弹幕窗整体透明度", self.browserOpacity, content))
+        browser_group.addSettingCard(
+            _setting_card(
+                FluentIcon.ALBUM,
+                "透明度",
+                "弹幕窗整体透明度",
+                _slider_value_control(self.browserOpacity),
+                content,
+            )
+        )
 
         self.browserHori = ComboBox()
         self.browserHori.addItems([f"{x}%" for x in range(10, 110, 10)])
@@ -204,7 +317,15 @@ class SettingsDialog(FluentDialog):
         self.rollingOpacity = Slider(Qt.Horizontal)
         self.rollingOpacity.setFixedWidth(_SLIDER_W)
         self.rollingOpacity.setValue(rd.get("opacity", 50))
-        rolling_group.addSettingCard(_setting_card(FluentIcon.ALBUM, "透明度", "滚动弹幕整体透明度", self.rollingOpacity, content))
+        rolling_group.addSettingCard(
+            _setting_card(
+                FluentIcon.ALBUM,
+                "透明度",
+                "滚动弹幕整体透明度",
+                _slider_value_control(self.rollingOpacity),
+                content,
+            )
+        )
 
         self.rollingArea = ComboBox()
         self.rollingArea.addItems([f"{x}%" for x in range(10, 110, 10)])
@@ -222,12 +343,28 @@ class SettingsDialog(FluentDialog):
         # QSlider 默认 0-100，>100 的配置被 setValue 静默截断且无法调高
         self.rollingSpeed.setRange(50, 200)
         self.rollingSpeed.setValue(rd.get("speed_percent", 85))
-        rolling_group.addSettingCard(_setting_card(FluentIcon.PLAY, "弹幕速度", "滚动速度（50-200%）", self.rollingSpeed, content))
+        rolling_group.addSettingCard(
+            _setting_card(
+                FluentIcon.PLAY,
+                "弹幕速度",
+                "滚动速度（50-200%）",
+                _slider_value_control(self.rollingSpeed),
+                content,
+            )
+        )
 
         self.rollingStroke = Slider(Qt.Horizontal)
         self.rollingStroke.setFixedWidth(_SLIDER_W)
         self.rollingStroke.setValue(rd.get("stroke_width", 30))
-        rolling_group.addSettingCard(_setting_card(FluentIcon.EDIT, "描边粗细", "文字描边宽度", self.rollingStroke, content))
+        rolling_group.addSettingCard(
+            _setting_card(
+                FluentIcon.EDIT,
+                "描边粗细",
+                "文字描边宽度",
+                _slider_value_control(self.rollingStroke, suffix=""),
+                content,
+            )
+        )
 
         self.rollingShadow = SwitchButton()
         self.rollingShadow.setChecked(rd.get("shadow_enabled", False))
@@ -260,11 +397,12 @@ class SettingsDialog(FluentDialog):
 
         group = SettingCardGroup("缓存", w)
 
-        self.cacheSize = LineEdit()
+        self.cacheSize = SpinBox()
         self.cacheSize.setFixedWidth(_EDIT_W)
-        self.cacheSize.setPlaceholderText("1-9000")
+        self.cacheSize.setRange(1, 9000)
+        self.cacheSize.setSuffix(" MB")
         current_mb = max(1, self.config.get("maxCacheSize", 2048000) // 1024000)
-        self.cacheSize.setText(str(current_mb))
+        self.cacheSize.setValue(current_mb)
         group.addSettingCard(_setting_card(FluentIcon.DOWNLOAD, "最大缓存(MB)", "缓存文件夹大小上限", self.cacheSize, w))
 
         path_box = QHBoxLayout()
@@ -330,7 +468,19 @@ class SettingsDialog(FluentDialog):
 
         self.menuAnimation = SwitchButton()
         self.menuAnimation.setChecked(self.config.get("menuAnimation", True))
-        behavior_group.addSettingCard(_setting_card(FluentIcon.MUSIC, "菜单动画", "菜单弹出时的展开动画", self.menuAnimation, w))
+        behavior_group.addSettingCard(_setting_card(FluentIcon.MUSIC, "界面动画", "菜单、页面和播放器控件的过渡动画", self.menuAnimation, w))
+
+        self.recordDanmaku = SwitchButton()
+        self.recordDanmaku.setChecked(self.config.get("danmakuRecordEnabled", False))
+        behavior_group.addSettingCard(
+            _setting_card(
+                FluentIcon.SAVE,
+                "记录弹幕事件",
+                "以 JSONL 保存结构化事件，便于复现与调试；默认关闭",
+                self.recordDanmaku,
+                w,
+            )
+        )
 
         layout.addWidget(behavior_group)
 
@@ -385,20 +535,40 @@ class SettingsDialog(FluentDialog):
         self.rollingBottom.setChecked(rolling.get("bottom_enabled", True))
         self.rollingFps.setCurrentText(str(rolling.get("fps", 60)))
 
-        self.cacheSize.setText(str(max(1, cfg.get("maxCacheSize", 2048000) // 1024000)))
+        self.cacheSize.setValue(max(1, cfg.get("maxCacheSize", 2048000) // 1024000))
         self.cachePath.setText(cfg.get("saveCachePath", ""))
         self.startDanmu.setChecked(cfg.get("startWithDanmu", True))
         self.startLive.setChecked(cfg.get("showStartLive", True))
         self.checkUpdate.setChecked(cfg.get("checkUpdate", True))
         self.menuAnimation.setChecked(cfg.get("menuAnimation", True))
+        self.recordDanmaku.setChecked(cfg.get("danmakuRecordEnabled", False))
         self.themeCombo.setCurrentIndex(0 if cfg.get("theme", "dark") == "dark" else 1)
         accent = cfg.get("accent", "blue")
         self.accentCombo.setCurrentIndex(ACCENT_NAMES.index(accent) if accent in ACCENT_NAMES else 0)
 
-    def showEvent(self, event):
+    def reloadFromConfig(self):
+        """从共享配置重载控件，用于隐藏后再次打开设置窗口。"""
+        controls = (
+            self.qualityCombo, self.decodeCombo, self.audioCombo, self.volumeSlider,
+            self.browserOpacity, self.browserHori, self.browserVert, self.browserType,
+            self.browserFilter, self.browserFont, self.browserMsgs,
+            self.rollingOpacity, self.rollingArea, self.rollingFont, self.rollingSpeed,
+            self.rollingStroke, self.rollingShadow, self.rollingTop, self.rollingBottom,
+            self.rollingFps, self.cacheSize, self.cachePath, self.startDanmu, self.startLive,
+            self.checkUpdate, self.menuAnimation, self.recordDanmaku, self.themeCombo,
+            self.accentCombo,
+        )
+        blockers = [QSignalBlocker(control) for control in controls]
+        try:
+            self._syncFromConfig()
+        finally:
+            del blockers
         self._original_accent = self.config.get("accent", "blue")
         self._settings_applied = False
-        self._syncFromConfig()
+        self.tabWidget.setAnimationEnabled(self.config.get("menuAnimation", True))
+
+    def showEvent(self, event):
+        self.reloadFromConfig()
         super().showEvent(event)
 
     def _previewAccent(self, index):
@@ -417,6 +587,62 @@ class SettingsDialog(FluentDialog):
     def closeEvent(self, event):
         self._restorePreview()
         super().closeEvent(event)
+
+    def _buildAboutTab(self):
+        scroll = SmoothScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.enableTransparentBackground()
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        shortcut_group = SettingCardGroup("快捷键", content)
+        for key, description in (
+            ("F", "进入或退出当前窗口全屏"),
+            ("H", "隐藏或显示播放控制条"),
+            ("M / S", "除鼠标悬停窗口外全部静音"),
+            ("1 - 9", "聚焦对应播放器"),
+            ("Ctrl + 1 - 9", "把房间加载到对应播放器"),
+            ("Esc", "退出全屏"),
+        ):
+            shortcut_group.addSettingCard(
+                SettingCard(FluentIcon.COMMAND_PROMPT, key, description, content)
+            )
+        layout.addWidget(shortcut_group)
+
+        about_group = SettingCardGroup("关于", content)
+        about_group.addSettingCard(
+            SettingCard(
+                FluentIcon.INFO,
+                f"{APP_NAME} {DISPLAY_VERSION}",
+                f"发布日期 {RELEASE_DATE} · BaoZi_Fly 维护版",
+                content,
+            )
+        )
+        about_group.addSettingCard(
+            HyperlinkCard(
+                "https://github.com/BaoZiFly-233/DD_Monitor",
+                "打开仓库",
+                FluentIcon.GITHUB,
+                "GitHub",
+                "源代码、版本说明与问题反馈",
+                content,
+            )
+        )
+        about_group.addSettingCard(
+            HyperlinkCard(
+                "https://github.com/BaoZiFly-233/DD_Monitor/releases",
+                "查看版本",
+                FluentIcon.UPDATE,
+                "发布页面",
+                "下载最新 Windows 构建",
+                content,
+            )
+        )
+        layout.addWidget(about_group)
+        layout.addStretch(1)
+        scroll.setWidget(content)
+        return scroll
 
     # ---- 应用 ----
 
@@ -456,11 +682,8 @@ class SettingsDialog(FluentDialog):
         rd["fps"] = int(self.rollingFps.currentText())
 
         # 缓存
-        try:
-            mb = int(self.cacheSize.text() or "2")
-            cfg["maxCacheSize"] = max(1024000, min(mb * 1024000, 9216000000))
-        except ValueError:
-            pass
+        mb = self.cacheSize.value()
+        cfg["maxCacheSize"] = max(1024000, min(mb * 1024000, 9216000000))
         cfg["saveCachePath"] = self.cachePath.text()
 
         # 通用
@@ -468,6 +691,7 @@ class SettingsDialog(FluentDialog):
         cfg["showStartLive"] = self.startLive.isChecked()
         cfg["checkUpdate"] = self.checkUpdate.isChecked()
         cfg["menuAnimation"] = self.menuAnimation.isChecked()
+        cfg["danmakuRecordEnabled"] = self.recordDanmaku.isChecked()
         set_menu_animation(cfg["menuAnimation"])
 
         # 主题 / 配色切换（全局生效，保存后立即生效）

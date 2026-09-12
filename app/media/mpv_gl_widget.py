@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QOpenGLContext, QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication
 from app.ui.uikit_bridge import current_color, theme_changed
+from app.media.mpv_runtime import read_video_frame_flags
 
 
 class MpvGLWidget(QOpenGLWidget):
@@ -19,6 +20,7 @@ class MpvGLWidget(QOpenGLWidget):
         super().__init__(parent)
         self._mpv = None
         self._render_context = None
+        self._gl_context = None
         self._proc_addr_cb = None
         self._danmaku_renderer = danmaku_renderer
         self._update_scheduled = False
@@ -31,20 +33,26 @@ class MpvGLWidget(QOpenGLWidget):
         # 对已销毁的 GL 上下文调用 mpv_render_context_render 导致崩溃
         self._closing = False
         self._danmaku_timer = QTimer(self)
+        self._danmaku_timer.setTimerType(Qt.PreciseTimer)
         self._danmaku_timer.setInterval(16)  # 默认 60fps, setDanmakuInterval 可调
         self._danmaku_timer.timeout.connect(self._on_danmaku_tick)
         self._render_suspended = False  # 窗口隐藏（页面切换）时挂起渲染
+        self._video_frame_serial = 0
+        self._frame_progress_available = False
+        self._frame_progress_error_logged = False
         self.frameSwapped.connect(self._on_frame_swapped)
         self.setUpdateBehavior(QOpenGLWidget.NoPartialUpdate)
         # 明暗/配色切换后重绘 GL 面，使无视频占位色及时更新
         theme_changed().connect(lambda *_: self.update())
         if self._danmaku_renderer is not None:
-            self._danmaku_renderer.setUpdateCallback(self._schedule_danmaku_updates)
+            self._danmaku_renderer.setUpdateCallback(self._on_danmaku_changed)
 
     def setDanmakuRenderer(self, renderer):
+        if self._danmaku_renderer is not None and self._danmaku_renderer is not renderer:
+            self._danmaku_renderer.setUpdateCallback(None)
         self._danmaku_renderer = renderer
         if self._danmaku_renderer is not None:
-            self._danmaku_renderer.setUpdateCallback(self._schedule_danmaku_updates)
+            self._danmaku_renderer.setUpdateCallback(self._on_danmaku_changed)
         self.update()
 
     def setDanmakuInterval(self, fps):
@@ -57,29 +65,32 @@ class MpvGLWidget(QOpenGLWidget):
             return
         if self._closing:
             return
-        # mpv_render_context_free 要求调用线程持有有效 GL 上下文；
-        # makeCurrent 失败（窗口隐藏/上下文失效）时跳过 C 层释放，
-        # 避免 libmpv 内部 GL 调用触发原生访问冲突。
-        gl_ok = False
-        try:
-            gl_ok = self.makeCurrent()
-        except Exception:
-            gl_ok = False
-        if gl_ok:
+        # QOpenGLWidget.makeCurrent() returns None, unlike
+        # QOpenGLContext.makeCurrent(surface). Verify the actual current context.
+        gl_ok = self._make_current()
+        if self._render_context is not None:
+            if not gl_ok:
+                raise RuntimeError("无法激活播放器的 OpenGL 上下文以释放渲染资源")
             self._free_render_context()
-        else:
-            self._render_context = None
         self._mpv = mpv_instance
+        self._video_frame_serial = 0
+        self._frame_progress_available = False
+        self._frame_progress_error_logged = False
         self._render_init_failed = False
         if mpv_instance is None:
             self._playback_active = False
         if gl_ok:
             self._ensure_render_context()
-        try:
+        if gl_ok:
             self.doneCurrent()
-        except Exception:
-            pass
         self.update()
+
+    def _make_current(self):
+        context = self.context()
+        if context is None or not context.isValid():
+            return False
+        self.makeCurrent()
+        return QOpenGLContext.currentContext() == context
 
     def hideEvent(self, event):
         """窗口隐藏（如导航切换离开直播监控页）：挂起 mpv 渲染与弹幕刷新，
@@ -102,10 +113,22 @@ class MpvGLWidget(QOpenGLWidget):
         self._playback_active = active
         self.update()
 
+    @property
+    def videoFrameSerial(self):
+        return self._video_frame_serial
+
+    @property
+    def frameProgressAvailable(self):
+        return self._frame_progress_available
+
     def initializeGL(self):
-        self._ensure_render_context()
         current_context = QOpenGLContext.currentContext()
         if current_context is not None:
+            if self._gl_context != current_context:
+                self._gl_context = current_context
+                current_context.aboutToBeDestroyed.connect(self._on_context_destroyed, Qt.DirectConnection)
+            self._render_init_failed = False
+            self._ensure_render_context()
             surface_format = current_context.format()
             logging.info(
                 "MpvGLWidget OpenGL 上下文: isGLES=%s version=%s.%s profile=%s dpr=%.2f",
@@ -116,10 +139,12 @@ class MpvGLWidget(QOpenGLWidget):
                 self.devicePixelRatioF(),
             )
         if self._danmaku_renderer is not None:
+            self._danmaku_renderer.setDevicePixelRatio(self.devicePixelRatioF())
             self._danmaku_renderer.initialize_gl()
 
     def resizeGL(self, width, height):
         if self._danmaku_renderer is not None:
+            self._danmaku_renderer.setDevicePixelRatio(self.devicePixelRatioF())
             self._danmaku_renderer.setViewportSize(width, height)
 
     def paintGL(self):
@@ -142,6 +167,19 @@ class MpvGLWidget(QOpenGLWidget):
                 funcs.glClearColor(0.0, 0.0, 0.0, 1.0)
             funcs.glClear(0x00004000)
         if self._render_context is not None and self._playback_active:
+            present_frame = False
+            try:
+                updated = bool(self._render_context.update())
+                if updated:
+                    flags = read_video_frame_flags(self._render_context)
+                    self._frame_progress_available = True
+                    # render.h: PRESENT=1, REDRAW=2, REPEAT=4.
+                    present_frame = bool(flags & 1) and not bool(flags & (2 | 4))
+            except Exception:
+                self._frame_progress_available = False
+                if not self._frame_progress_error_logged:
+                    logging.debug("mpv 视频帧进度探测不可用", exc_info=True)
+                    self._frame_progress_error_logged = True
             try:
                 self._render_context.render(
                     opengl_fbo={
@@ -151,10 +189,16 @@ class MpvGLWidget(QOpenGLWidget):
                         "internal_format": 0,
                     },
                     flip_y=True,
+                    # UI 的弹幕 tick 不应被 mpv 等待目标显示时刻阻塞；
+                    # VideoWidget 使用 video-timing-offset=0 保持音画时序。
+                    block_for_target_time=False,
                 )
+                if present_frame:
+                    self._video_frame_serial += 1
             except Exception:
                 logging.debug("MpvGLWidget render 失败", exc_info=True)
-        if self._danmaku_renderer is not None:
+        if self._danmaku_renderer is not None and self._danmaku_renderer.hasActiveDanmaku():
+            self._danmaku_renderer.setDevicePixelRatio(dpr)
             painter = QPainter(self)
             try:
                 self._danmaku_renderer.paint(painter, self.width(), self.height())
@@ -165,8 +209,8 @@ class MpvGLWidget(QOpenGLWidget):
     def _ensure_render_context(self):
         if self._render_context is not None or self._mpv is None or self._render_init_failed:
             return
-        current_context = QOpenGLContext.currentContext() or self.context()
-        if current_context is None:
+        current_context = QOpenGLContext.currentContext()
+        if current_context is None or current_context != self.context():
             return
         import mpv
 
@@ -182,21 +226,41 @@ class MpvGLWidget(QOpenGLWidget):
             self._render_context.update_cb = self._on_mpv_update
         except Exception:
             self._render_init_failed = True
-            raise
+            logging.exception("MPV OpenGL 渲染上下文初始化失败")
 
     def _free_render_context(self):
         if self._render_context is not None:
-            try:
-                self._render_context.free()
-            except Exception:
-                pass
+            context = self._render_context
             self._render_context = None
+            # python-mpv 1.0.8 replaces its ctypes trampoline BEFORE calling
+            # mpv_render_context_set_update_callback. Keep the old trampoline
+            # alive across that setter and free(): a native render thread may
+            # still be returning through it even after callbacks become no-ops.
+            callback_keepalive = vars(context).get("_update_fn_wrapper")
+            context.update_cb = None
+            context.free()
+            del callback_keepalive
+        self._update_scheduled = False
+
+    @Slot()
+    def _on_context_destroyed(self):
+        """Release native resources before Qt replaces a reparented GL surface."""
+        if self._render_context is not None:
+            if not self._make_current():
+                logging.error("OpenGL 上下文失效，无法释放 MPV 渲染资源")
+                return
+            self._free_render_context()
+            self.doneCurrent()
+        if self._gl_context is not None:
+            self._gl_context.aboutToBeDestroyed.disconnect(self._on_context_destroyed)
+        self._gl_context = None
+        self._render_init_failed = False
 
     def _get_proc_address(self, _, name):
         if not name:
             return 0
-        current_context = QOpenGLContext.currentContext() or self.context()
-        if current_context is None:
+        current_context = QOpenGLContext.currentContext()
+        if current_context is None or current_context != self.context():
             return 0
         proc = current_context.getProcAddress(QByteArray(name))
         if proc is None:
@@ -227,21 +291,36 @@ class MpvGLWidget(QOpenGLWidget):
     def _on_frame_swapped(self):
         if self._closing or self._render_context is None:
             return
+        if not self._make_current():
+            return
         try:
             self._render_context.report_swap()
         except Exception:
             logging.debug("MpvGLWidget report_swap 调用失败", exc_info=True)
+        finally:
+            self.doneCurrent()
 
     def _schedule_danmaku_updates(self):
-        if self._danmaku_renderer is not None and self._danmaku_renderer.hasActiveDanmaku():
+        if self._closing or self._render_suspended or not self.isVisible():
+            self._danmaku_timer.stop()
+        elif self._danmaku_renderer is not None and self._danmaku_renderer.hasActiveDanmaku():
             if not self._danmaku_timer.isActive():
                 self._danmaku_timer.start()
         else:
             self._danmaku_timer.stop()
 
+    def _on_danmaku_changed(self):
+        self._schedule_danmaku_updates()
+        if not self._closing and not self._render_suspended and self.isVisible():
+            # Clearing the last bullet also needs one repaint on a paused video.
+            self.update()
+
     @Slot()
     def _on_danmaku_tick(self):
-        if self._danmaku_renderer is None or not self._danmaku_renderer.hasActiveDanmaku():
+        if (
+            self._closing or self._render_suspended or not self.isVisible()
+            or self._danmaku_renderer is None or not self._danmaku_renderer.hasActiveDanmaku()
+        ):
             self._danmaku_timer.stop()
             return
         self.update()
@@ -290,15 +369,7 @@ class MpvGLWidget(QOpenGLWidget):
             self.frameSwapped.disconnect(self._on_frame_swapped)
         except (RuntimeError, TypeError):
             pass
-        try:
-            self.makeCurrent()
-        except Exception:
-            pass
         if self._danmaku_renderer is not None:
             self._danmaku_renderer.cleanup_gl()
-        self._free_render_context()
-        try:
-            self.doneCurrent()
-        except Exception:
-            pass
+        self._on_context_destroyed()
         super().closeEvent(event)

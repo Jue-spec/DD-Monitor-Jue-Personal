@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import http.cookies
 import logging
+import random
 import threading
 import uuid
 from typing import Optional
@@ -16,7 +17,10 @@ from PySide6.QtCore import QThread, Signal
 
 import blivedm
 import blivedm.models.web as web_models
+from blivedm.clients.ws_base import Operation
 from app.danmaku.events import DanmakuEvent, normalize_timestamp_ms
+from app.danmaku.history import fetch_recent_events
+from app.danmaku.runtime import ConnectionPhase, DanmakuConnectionState, retry_delay
 
 
 class _BlivedmNoiseFilter(logging.Filter):
@@ -74,6 +78,18 @@ def _medal_fields(message):
     if not isinstance(medal, dict):
         return "", 0
     return str(medal.get("medal_name") or ""), _safe_int(medal.get("medal_level"))
+
+
+class _ObservableBLiveClient(blivedm.BLiveClient):
+    def __init__(self, room_id, *, status_callback, **kwargs):
+        super().__init__(room_id, **kwargs)
+        self._status_callback = status_callback
+
+    async def _parse_business_message(self, header, body):
+        await super()._parse_business_message(header, body)
+        # An open socket is not yet an authenticated room subscription.
+        if header.operation == Operation.AUTH_REPLY:
+            self._status_callback(ConnectionPhase.CONNECTED, 0, 0.0, "")
 
 
 class DanmakuHandler(blivedm.BaseHandler):
@@ -207,6 +223,8 @@ class remoteThread(QThread):
     """Receive one immutable room generation on an asyncio worker thread."""
 
     message = Signal(object)
+    stateChanged = Signal(object)
+    historyLoaded = Signal(int)
 
     def __init__(self, roomID, sessionData=""):
         super().__init__()
@@ -227,6 +245,18 @@ class remoteThread(QThread):
             self.connectionID = int(connection_id)
         self._stop_requested.clear()
 
+    def _emit_state(self, room_id, connection_id, phase, attempt=0, retry_in=0.0, detail=""):
+        self.stateChanged.emit(
+            DanmakuConnectionState(
+                room_id=str(room_id),
+                connection_id=int(connection_id),
+                phase=phase,
+                attempt=int(attempt),
+                retry_in=float(retry_in),
+                detail=str(detail or ""),
+            )
+        )
+
     def stop(self):
         self._stop_requested.set()
         if self._loop and self._loop.is_running() and self._stop_event is not None:
@@ -243,6 +273,7 @@ class remoteThread(QThread):
         if not room_id or room_id == "0" or self._stop_requested.is_set():
             return
 
+        self._emit_state(room_id, connection_id, ConnectionPhase.CONNECTING)
         try:
             seed = int(hashlib.md5(room_id.encode()).hexdigest()[:8], 16)
             delay = 0.3 + (seed % 1500) / 1000.0
@@ -255,20 +286,28 @@ class remoteThread(QThread):
         asyncio.set_event_loop(self._loop)
         try:
             self._loop.run_until_complete(self._connect(room_id, session_data, connection_id))
-        except Exception:
+        except Exception as exc:
+            self._emit_state(room_id, connection_id, ConnectionPhase.ERROR, detail=str(exc))
             logging.exception("弹幕线程 room=%s generation=%s 异常退出", room_id, connection_id)
         finally:
             try:
                 if not self._loop.is_closed():
                     self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+                    self._loop.run_until_complete(self._loop.shutdown_default_executor())
             except Exception:
                 pass
             if not self._loop.is_closed():
                 self._loop.close()
             self._loop = None
             self._stop_event = None
+            if self._stop_requested.is_set():
+                self._emit_state(room_id, connection_id, ConnectionPhase.STOPPED)
 
     async def _connect(self, room_id, session_data, connection_id):
+        self._stop_event = asyncio.Event()
+        if self._stop_requested.is_set():
+            self._stop_event.set()
+            return
         cookies = http.cookies.SimpleCookie()
         cookies["buvid3"] = _generate_buvid3()
         cookies["buvid3"]["domain"] = "bilibili.com"
@@ -278,27 +317,58 @@ class remoteThread(QThread):
 
         session = aiohttp.ClientSession()
         session.cookie_jar.update_cookies(cookies)
+        client = None
+        history_task = None
+        stop_task = None
         try:
-            client = blivedm.BLiveClient(int(room_id), session=session)
-            client.set_handler(DanmakuHandler(self.message, room_id, connection_id))
-            client.set_reconnect_policy(
-                blivedm.utils.make_linear_retry_policy(
-                    start_interval=1.0,
-                    interval_step=2.0,
-                    max_interval=30.0,
-                )
+            def emit_client_state(phase, attempt=0, retry_in=0.0, detail=""):
+                self._emit_state(room_id, connection_id, phase, attempt, retry_in, detail)
+
+            client = _ObservableBLiveClient(
+                int(room_id), session=session, status_callback=emit_client_state
             )
+            client.set_handler(DanmakuHandler(self.message, room_id, connection_id))
+
+            def reconnect_policy(retry_count, total_retry_count):
+                delay = retry_delay(retry_count, random_value=random.random())
+                emit_client_state(
+                    ConnectionPhase.RECONNECTING,
+                    total_retry_count,
+                    delay,
+                    "连接中断，准备重试",
+                )
+                return delay
+
+            client.set_reconnect_policy(reconnect_policy)
             client.start()
-            logging.info("弹幕连接已启动 room=%s generation=%s", room_id, connection_id)
+            history_task = asyncio.create_task(
+                fetch_recent_events(room_id, connection_id, limit=20, timeout=5.0, session=session)
+            )
+            stop_task = asyncio.create_task(self._stop_event.wait())
+            done, _ = await asyncio.wait((history_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+            if stop_task in done:
+                return
             try:
-                self._stop_event = asyncio.Event()
-                if self._stop_requested.is_set():
-                    self._stop_event.set()
-                await self._stop_event.wait()
-            finally:
-                await client.stop_and_close()
-                logging.info("弹幕连接已关闭 room=%s generation=%s", room_id, connection_id)
-        except Exception:
+                history = await history_task
+            except Exception as exc:
+                logging.info("历史弹幕加载失败 room=%s: %s", room_id, exc)
+                history = []
+            for event in history:
+                self.message.emit(event)
+            self.historyLoaded.emit(len(history))
+            logging.info("弹幕连接已启动 room=%s generation=%s", room_id, connection_id)
+            await stop_task
+        except Exception as exc:
+            self._emit_state(room_id, connection_id, ConnectionPhase.ERROR, detail=str(exc))
             logging.exception("弹幕连接 room=%s generation=%s 失败", room_id, connection_id)
         finally:
-            await session.close()
+            tasks = [task for task in (history_task, stop_task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                if client is not None:
+                    await client.stop_and_close()
+            finally:
+                await session.close()
+                logging.info("弹幕连接已关闭 room=%s generation=%s", room_id, connection_id)

@@ -3,8 +3,8 @@ from app.core import http_utils
 from PySide6.QtCore import QThread, Signal, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from app.ui.title_bar import FluentWindow
-from PySide6.QtWidgets import QGridLayout, QLabel, QTextBrowser
-from qfluentwidgets_pro import PushButton, PrimaryPushButton
+from PySide6.QtWidgets import QGridLayout
+from qfluentwidgets_pro import BodyLabel, TextBrowser, PushButton, PrimaryPushButton
 from app.core.app_version import parse_version
 
 
@@ -56,21 +56,21 @@ class updateReminder(FluentWindow):
         self.resize(600, 400)
         self.layout = QGridLayout()
         self.setLayout(self.layout)
-        label = QLabel("检测到新版本 是否前往下载？")
+        label = BodyLabel("发现新版本")
         label.setAlignment(Qt.AlignCenter)
         self.layout.addWidget(label, 0, 0, 1, 3)
 
-        self.updateInfo = QTextBrowser()
+        self.updateInfo = TextBrowser()
         self.layout.addWidget(self.updateInfo, 1, 0, 3, 3)
 
         noMoreButton = PushButton("不再提示")
         noMoreButton.clicked.connect(self.noMoreSignal.emit)
         noMoreButton.clicked.connect(self.close)
         self.layout.addWidget(noMoreButton, 4, 0, 1, 1)
-        noButton = PushButton("否")
+        noButton = PushButton("稍后再说")
         noButton.clicked.connect(self.close)
         self.layout.addWidget(noButton, 4, 1, 1, 1)
-        yesButton = PrimaryPushButton("是")
+        yesButton = PrimaryPushButton("查看更新")
         yesButton.clicked.connect(self.openURL)
         yesButton.clicked.connect(self.close)
         self.layout.addWidget(yesButton, 4, 2, 1, 1)

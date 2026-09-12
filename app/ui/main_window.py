@@ -6,15 +6,13 @@
 
 import os
 import sys
-import threading
+import time
 import logging
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
-    QDockWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -22,41 +20,38 @@ from PySide6.QtGui import (
     QAction,
     QCursor,
     QDesktopServices,
-    QFont,
     QGuiApplication,
     QHideEvent,
-    QIntValidator,
     QShowEvent,
 )
-from PySide6.QtCore import QByteArray, QPoint, QSize, QThread, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QByteArray, QPoint, QSize, QThread, QTimer, QUrl, Qt
 from app.ui.layout_config import layoutList
 from app.ui.layout_panel import LayoutSettingPanel
-from app.ui.title_bar import AppTitleBar, FluentWindow, apply_fullscreen_style
+from app.ui.title_bar import AppTitleBar, apply_fullscreen_style
 from app.ui.video_widget import VideoWidget
+from app.danmaku.replay import DanmakuEventRecorder
 from app.ui.liver_select import LiverPanel
-from app.core.config_manager import ConfigManager, MAX_WINDOWS, WINDOW_CARD_WIDTH, DISPLAY_RATIOS
-from app.core.bili_credential import normalize_credential_data, build_credential, credential_to_dict
+from app.core.config_manager import ConfigManager, MAX_WINDOWS, DISPLAY_RATIOS
+from app.core.bili_credential import normalize_credential_data
 
 from qfluentwidgets_pro import (
     CaptionLabel,
+    BodyLabel,
     FluentIcon,
     Icon,
-    LineEdit,
     PushButton as FPushButton,
-    PrimaryPushButton as FPrimaryPushButton,
     RoundMenu,
     Slider as FluentSlider,
-    SmoothScrollArea,
     StrongBodyLabel,
 )
-from qfluentwidgets_pro.qframelesswindow.windows import WindowsFramelessMainWindow
-from app.ui.uikit_bridge import confirm, info, current_color, theme_changed
-from bilibili_api import sync
-from bilibili_api.exceptions import CredentialNoBiliJctException
-from app.ui.danmu import GlobalDanmuOption
+from qfluentwidgets_pro.qframelesswindow import FramelessMainWindow
+from app.ui.uikit_bridge import confirm, info
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.login import LoginDialog
-from app.core.app_version import APP_NAME, DISPLAY_VERSION, VERSION, RELEASE_DATE, parse_version
+from app.core.app_version import DISPLAY_VERSION, VERSION, parse_version
+from app.core.paths import get_application_path
+from app.services.account import CredentialRefreshWorker
+from app.ui.workspace import ControlWidget, ScrollArea, DockWidget, StartLiveWindow
 
 def _hard_exit():
     """退出竞态窗口防护：checkUpdate/凭据刷新/热门列表等后台线程仍在运行，
@@ -74,252 +69,16 @@ def _hard_exit():
         _kernel32.TerminateProcess(_kernel32.GetCurrentProcess(), 0)
 
 
-def get_application_path() -> str:
-    """返回程序根目录（frozen 打包后为可执行文件所在目录）。
-
-    资源（resources/）与运行时配置均以它为基准定位。
-    """
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def _translate(context, text, disambig):
-    return QApplication.translate(context, text, disambig)
 
 
-class CredentialRefreshWorker(QThread):
-    refreshed = Signal(dict)
-    failed = Signal(str)
-    skipped = Signal(str)
-
-    def __init__(self, credential_data, sessionData):
-        super().__init__()
-        self.credential_data = normalize_credential_data(credential_data, sessdata=sessionData)
-        self.sessionData = sessionData
-
-    def run(self):
-        credential = build_credential(self.credential_data, sessdata=self.sessionData)
-        if credential is None:
-            self.failed.emit("凭据无效，无法刷新")
-            return
-        try:
-            if sync(credential.check_refresh()):
-                sync(credential.refresh())
-                self.refreshed.emit(credential_to_dict(credential))
-        except CredentialNoBiliJctException:
-            # 旧凭据缺 bili_jct 无法续期：不是登录失效，观看/关注列表等读操作不受影响，
-            # 重新扫码登录可补齐 bili_jct（login.py 已从 Set-Cookie 捕获完整凭据）。
-            self.skipped.emit("凭据缺少 bili_jct，本次跳过续期（不影响观看与关注列表等读操作）")
-        except Exception as e:
-            logging.exception("[LOGIN] 验证登录异常")
-            self.failed.emit(str(e))
 
 
-class ControlWidget(QWidget):
-    heightValue = Signal(int)
-
-    def __init__(self):
-        super(ControlWidget, self).__init__()
-
-    def resizeEvent(self, QResizeEvent):
-        self.heightValue.emit(self.height())
 
 
-class ScrollArea(SmoothScrollArea):
-    multipleTimes = Signal(int)
-    addLiver = Signal()
-    clearAll = Signal()
-
-    def __init__(self):
-        super(ScrollArea, self).__init__()
-        self.multiple = self.width() // WINDOW_CARD_WIDTH
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
-    def sizeHint(self):
-        return QSize(100, 90)
-
-    def mouseReleaseEvent(self, QMouseEvent):
-        if QMouseEvent.button() == Qt.RightButton:
-            # RoundMenu.exec 非阻塞，菜单项用 triggered 信号处理
-            menu = RoundMenu()
-            addLiver = menu.addAction("添加直播间")
-            addLiver.triggered.connect(lambda: self.addLiver.emit())
-            menu.addSeparator()  # 添加分割线，防止误操作
-            clearAll = menu.addAction("清空")
-            clearAll.triggered.connect(lambda: self.clearAll.emit())
-            menu.exec(self.mapToGlobal(QMouseEvent.position().toPoint()))
-
-    def wheelEvent(self, event):
-        if event.angleDelta().y() < 0:
-            value = self.verticalScrollBar().value()
-            self.verticalScrollBar().setValue(value + 80)
-        elif event.angleDelta().y() > 0:
-            value = self.verticalScrollBar().value()
-            self.verticalScrollBar().setValue(value - 80)
-
-    def resizeEvent(self, event):
-        # QAbstractScrollArea 必须先更新 viewport 几何；旧实现跳过基类调用，
-        # 顶部 Dock 变矮后滚动范围不会随内容更新，卡片因此被直接裁切。
-        super().resizeEvent(event)
-        content = self.widget()
-        if content is not None and hasattr(content, "syncFlowHeight"):
-            content.syncFlowHeight(self.viewport().width())
-        multiple = self.width() // WINDOW_CARD_WIDTH
-        if multiple and multiple != self.multiple:  # 按卡片长度的倍数调整且不为0
-            self.multiple = multiple
-            self.multipleTimes.emit(multiple)
 
 
-class DockWidget(QDockWidget):
-    """可自由停靠的工作面板，保留 Qt 原生拖动、浮动与关闭行为。"""
-
-    def __init__(self, title, parent=None):
-        super().__init__(title, parent)
-        self.setObjectName(f"dock-{title}")
-        self.setAllowedAreas(Qt.AllDockWidgetAreas)
-        self.setFeatures(
-            QDockWidget.DockWidgetClosable
-            | QDockWidget.DockWidgetMovable
-            | QDockWidget.DockWidgetFloatable
-        )
-
-
-class StartLiveWindow(QWidget):
-    """开播提醒弹窗 — 无边框横幅（无标题栏，拖动移动）"""
-
-    def __init__(self):
-        super(StartLiveWindow, self).__init__()
-        self.setWindowTitle("开播提醒")
-        self.setWindowFlags(
-            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
-        )
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.resize(240, 70)
-        self._drag_pos = None
-        self.tipLabel = QLabel()
-        # 提醒横幅背景/文字取自主题令牌，随明暗主题变化
-        self.tipLabel.setFont(QFont("微软雅黑", 15, QFont.Bold))
-        self._applyTipTheme()
-        theme_changed().connect(self._applyTipTheme)
-        layout = QGridLayout(self)
-        layout.setContentsMargins(3, 3, 3, 3)
-        layout.addWidget(self.tipLabel)
-
-        self.hideTimer = QTimer(self)
-        self.hideTimer.setInterval(10000)
-        self.hideTimer.timeout.connect(self.hide)  # 10秒倒计时结束隐藏
-
-    def _applyTipTheme(self, *args):
-        self.tipLabel.setStyleSheet(
-            f"background-color:{current_color('primary.subtle')};color:{current_color('primary')}"
-        )
-
-    def mousePressEvent(self, event):  # 点击的话就停止倒计时
-        self.hideTimer.stop()
-        if event.button() == Qt.LeftButton:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self._drag_pos is not None and event.buttons() & Qt.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        self._drag_pos = None
-        super().mouseReleaseEvent(event)
-
-
-class CacheSetting(FluentWindow):
-    """缓存设置窗口"""
-
-    setting = Signal(list)
-
-    def __init__(self):
-        super(CacheSetting, self).__init__(title="缓存设置")
-        self.resize(400, 230)
-        layout = QGridLayout(self)
-        layout.addWidget(QLabel("最大缓存(GB)"), 0, 0, 1, 1)
-        self.maxCacheEdit = LineEdit()
-        self.maxCacheEdit.setValidator(QIntValidator(1, 9))
-        layout.addWidget(self.maxCacheEdit, 0, 1, 1, 3)
-        layout.addWidget(QLabel("缓存自动备份至以上路径 (若不填则默认删除)"), 2, 0, 1, 3)
-        selectButton = FPushButton("备份路径")
-        selectButton.clicked.connect(self.selectCopyPath)
-        layout.addWidget(selectButton, 1, 0, 1, 1)
-        self.savePathEdit = LineEdit()
-        layout.addWidget(self.savePathEdit, 1, 1, 1, 3)
-        okButton = FPrimaryPushButton("OK")
-        okButton.clicked.connect(self.sendSetting)
-        layout.addWidget(okButton, 2, 3, 1, 1)
-
-    def selectCopyPath(self):
-        savePath = QFileDialog.getExistingDirectory(self, "选择备份缓存路径", None, QFileDialog.ShowDirsOnly)
-        if savePath:
-            self.savePathEdit.setText(savePath)
-
-    def sendSetting(self):
-        self.setting.emit([self.maxCacheEdit.text(), self.savePathEdit.text()])
-        self.hide()
-
-
-class Version(FluentWindow):
-    """版本说明窗口"""
-
-    def __init__(self):
-        super(Version, self).__init__(title="当前版本")
-        self.resize(350, 260)
-        layout = QGridLayout(self)
-        layout.addWidget(QLabel(f"{APP_NAME} v{DISPLAY_VERSION} ({RELEASE_DATE})"), 0, 0, 1, 2)
-        layout.addWidget(QLabel("原作者：神君Channel"), 1, 0, 1, 2)
-        layout.addWidget(QLabel("魔改维护：BaoZi_Fly"), 2, 0, 1, 2)
-        layout.addWidget(QLabel("特别鸣谢：大锅饭 美东矿业 inkydragon 聪_哥 PR"), 3, 0, 1, 2)
-        releases_url = QLabel("")
-        releases_url.setOpenExternalLinks(True)
-        releases_url.setText(
-            _translate(
-                "MainWindow",
-                '<html><head/><body><p><a href="https://space.bilibili.com/637783">\
-<span style=" text-decoration: underline; color:#cccccc;">原作者：https://space.bilibili.com/637783</span></a></p></body></html>',
-                None,
-            )
-        )
-        layout.addWidget(releases_url, 1, 1, 1, 2, Qt.AlignRight)
-        fork_url = QLabel("")
-        fork_url.setOpenExternalLinks(True)
-        fork_url.setText(
-            _translate(
-                "MainWindow",
-                '<html><head/><body><p><a href="https://space.bilibili.com/34094740">\
-<span style=" text-decoration: underline; color:#cccccc;">魔改：https://space.bilibili.com/34094740</span></a></p></body></html>',
-                None,
-            )
-        )
-        layout.addWidget(fork_url, 2, 1, 1, 2, Qt.AlignRight)
-
-        checkButton = FPushButton("检查更新")
-        checkButton.setFixedHeight(40)
-        checkButton.clicked.connect(self.checkUpdate)
-        layout.addWidget(checkButton, 0, 2, 1, 1)
-
-    def checkUpdate(self):
-        QDesktopServices.openUrl(QUrl(r"https://gitee.com/zhimingshenjun/DD_Monitor_latest/releases"))
-
-
-class HotKey(FluentWindow):
-    """热键说明窗口"""
-
-    def __init__(self):
-        super(HotKey, self).__init__(title="快捷键")
-        self.resize(350, 240)
-        layout = QGridLayout(self)
-        layout.addWidget(QLabel("F、f —— 全屏"), 0, 0)
-        layout.addWidget(QLabel("H、h —— 隐藏控制条"), 1, 0)
-        layout.addWidget(QLabel("M、m、S、s —— 除当前鼠标悬停窗口外全部静音"), 2, 0)
-        layout.addWidget(QLabel("1 - 9 —— 聚焦对应窗口"), 3, 0)
-        layout.addWidget(QLabel("Ctrl + 1 - 9 —— 加载房间到对应窗口"), 4, 0)
-        layout.addWidget(QLabel("Esc —— 退出全屏"), 5, 0)
 
 
 class CheckDanmmuProvider(QThread):
@@ -344,7 +103,7 @@ class CheckDanmmuProvider(QThread):
             logging.error("解析弹幕域名失败: %s", e)
 
 
-class MainWindow(WindowsFramelessMainWindow):
+class MainWindow(FramelessMainWindow):
     """主窗口（无边框 + Fluent 自绘标题栏）"""
 
     def __init__(self, cacheFolder, progressBar, progressText):
@@ -389,13 +148,21 @@ class MainWindow(WindowsFramelessMainWindow):
         self.config["credential"] = self.credential
         self.config["sessionData"] = self.sessionData
         self.danmuSettingPanel = None
+        self.danmakuRecorder = DanmakuEventRecorder(
+            os.path.join(get_application_path(), "logs", "danmaku-events.jsonl"),
+            enabled=True,
+        )
 
         # ---- 主工作区：播放台为中央区域，控制台/卡片槽使用可停靠面板 ----
         mainWidget = QWidget()
+        mainWidget.setObjectName("monitorWorkspace")
+        mainWidget.setStyleSheet(
+            "QWidget#monitorWorkspace { background-color: palette(base); }"
+        )
         self.monitorPage = mainWidget  # 兼容外部脚本对监控区域的引用
         self.mainLayout = QGridLayout(mainWidget)
-        self.mainLayout.setSpacing(0)
-        self.mainLayout.setContentsMargins(0, 0, 0, 0)
+        self.mainLayout.setSpacing(6)
+        self.mainLayout.setContentsMargins(6, 6, 6, 6)
         self.setDockNestingEnabled(True)
 
         from qfluentwidgets_pro.components.navigation import (
@@ -410,7 +177,7 @@ class MainWindow(WindowsFramelessMainWindow):
         self.setMenuWidget(self.navigationInterface)
         self.setCentralWidget(mainWidget)
 
-        # 顶栏是命令入口，不再用整页承载单个按钮。
+        # 按任务组织入口；低频设置不与实时播放命令重复铺满顶栏。
         self.navigationInterface.addItem(
             routeKey="monitor",
             icon=FluentIcon.VIDEO,
@@ -418,31 +185,17 @@ class MainWindow(WindowsFramelessMainWindow):
             onClick=lambda: None,
         )
         self.navigationInterface.addItem(
-            routeKey="layout",
+            routeKey="rooms",
+            icon=FluentIcon.ADD,
+            text="直播间",
+            onClick=lambda: self.liverPanel.openLiverRoomPanel(),
+            selectable=False,
+        )
+        self.navigationInterface.addItem(
+            routeKey="workspace",
             icon=FluentIcon.LAYOUT,
-            text="布局方式",
-            onClick=self.openLayoutSetting,
-            selectable=False,
-        )
-        self.navigationInterface.addItem(
-            routeKey="control",
-            icon=FluentIcon.COMMAND_PROMPT,
-            text="控制台",
-            onClick=lambda: self._toggleDock(self.controlDock),
-            selectable=False,
-        )
-        self.navigationInterface.addItem(
-            routeKey="cards",
-            icon=FluentIcon.ALBUM,
-            text="卡片面板",
-            onClick=lambda: self._toggleDock(self.cardDock),
-            selectable=False,
-        )
-        self.navigationInterface.addItem(
-            routeKey="danmaku",
-            icon=FluentIcon.CHAT,
-            text="弹幕设置",
-            onClick=self.openGlobalDanmuSetting,
+            text="布局与面板",
+            onClick=lambda: self._showNavigationMenu("workspace", self.optionMenu),
             selectable=False,
         )
         self.navigationInterface.addItem(
@@ -453,32 +206,18 @@ class MainWindow(WindowsFramelessMainWindow):
             selectable=False,
         )
         self.navigationInterface.addItem(
-            routeKey="options", icon=FluentIcon.MENU, text="全局",
-            onClick=lambda: self.optionMenu.popup(QCursor.pos()),
-            selectable=False, position=TopNavigationItemPosition.RIGHT,
-        )
-        self.navigationInterface.addItem(
             routeKey="account", icon=FluentIcon.PEOPLE, text="账号",
-            onClick=lambda: self.loginMenu.popup(QCursor.pos()),
+            onClick=lambda: self._showNavigationMenu("account", self.loginMenu),
             selectable=False, position=TopNavigationItemPosition.RIGHT,
         )
         self.navigationInterface.addItem(
             routeKey="help", icon=FluentIcon.HELP, text="帮助",
-            onClick=lambda: self.versionMenu.popup(QCursor.pos()),
-            selectable=False, position=TopNavigationItemPosition.RIGHT,
-        )
-        self.navigationInterface.addItem(
-            routeKey="donate", icon=FluentIcon.HEART, text="投喂",
-            onClick=lambda: self.payMenu.popup(QCursor.pos()),
+            onClick=lambda: self._showNavigationMenu("help", self.versionMenu),
             selectable=False, position=TopNavigationItemPosition.RIGHT,
         )
         self.navigationInterface.expand(useAni=False)
         self.navigationInterface.setCurrentItem("monitor")
-        self.layoutSettingPanel = LayoutSettingPanel()
-        self.layoutSettingPanel.layoutConfig.connect(self.changeLayout)
-        self.version = None
-        self.cacheSetting = None
-        self.hotKey = None
+        self.layoutSettingPanel = None
         self._pay = None  # 延迟创建
         self.startLiveWindow = None
         self.loginDialog = LoginDialog(self)
@@ -532,10 +271,11 @@ class MainWindow(WindowsFramelessMainWindow):
         # 延迟创建 OpenGL 上下文，避免 16 个同时初始化导致栈溢出
         QTimer.singleShot(0, self.setPlayer)
 
-        # 可停靠控制台：可拖动到任意边缘，也可浮动成独立工具窗。
+        # 默认工作区：控制台与卡片面板并排停靠在上方，播放台位于下方。
+        # 两个 Dock 仍可自由拖动、浮动、关闭并保存布局。
         self.controlDock = DockWidget("控制台", self)
-        self.controlDock.setMinimumWidth(196)
-        self.addDockWidget(Qt.LeftDockWidgetArea, self.controlDock)
+        self.controlDock.setMinimumWidth(260)
+        self.addDockWidget(Qt.TopDockWidgetArea, self.controlDock)
         self.controlWidget = ControlWidget()
         self.controlWidget.heightValue.connect(self.showAddButton)
         self.controlDock.setWidget(self.controlWidget)
@@ -599,15 +339,17 @@ class MainWindow(WindowsFramelessMainWindow):
         self.controlBarLayout.addStretch()
         progressText.setText("设置全局控制...")
 
-        # 可停靠卡片槽：默认位于右侧，关闭后可从顶栏重新显示。
+        # 可停靠卡片槽：默认与控制台并排位于上方。
         self.scrollArea = ScrollArea()
         self.scrollArea.setStyleSheet("border-width:0px")
         self.scrollArea.setWidgetResizable(True)
         self.cardDock = DockWidget("卡片面板", self)
-        self.cardDock.setMinimumWidth(190)
+        self.cardDock.setMinimumWidth(420)
         self.cardDock.setWidget(self.scrollArea)
-        self.addDockWidget(Qt.RightDockWidgetArea, self.cardDock)
-        self.resizeDocks([self.controlDock, self.cardDock], [220, 380], Qt.Horizontal)
+        self.addDockWidget(Qt.TopDockWidgetArea, self.cardDock)
+        self.splitDockWidget(self.controlDock, self.cardDock, Qt.Horizontal)
+        self.resizeDocks([self.controlDock, self.cardDock], [320, 900], Qt.Horizontal)
+        self.resizeDocks([self.controlDock, self.cardDock], [238, 238], Qt.Vertical)
 
         # 主播添加窗口
         self.liverPanel = LiverPanel(self.config["roomid"], get_application_path())
@@ -628,47 +370,17 @@ class MainWindow(WindowsFramelessMainWindow):
         progressText.setText("设置主播选择控制...")
 
         # ---- 菜单设置 ----
-        self.optionMenu = RoundMenu("设置", self)
+        self.optionMenu = RoundMenu("布局与面板", self)
         self.controlBarLayoutToken = self.config["control"]
-        settingsAction = QAction("打开设置面板...", self, triggered=self.openSettingsDialog)
-        self.optionMenu.addAction(settingsAction)
-        self.optionMenu.addSeparator()
         layoutConfigAction = QAction("布局方式", self, triggered=self.openLayoutSetting)
         self.optionMenu.addAction(layoutConfigAction)
+        self.optionMenu.addAction(self.controlDock.toggleViewAction())
+        self.optionMenu.addAction(self.cardDock.toggleViewAction())
         resetWorkspaceAction = QAction(
             "恢复默认面板布局", self, triggered=self.resetDockLayout
         )
         self.optionMenu.addAction(resetWorkspaceAction)
-        globalQualityMenu = self.optionMenu.addMenu("全局画质 ►")
-        originQualityAction = QAction("原画", self, triggered=lambda: self.globalQuality(10000))
-        globalQualityMenu.addAction(originQualityAction)
-        bluerayQualityAction = QAction("蓝光", self, triggered=lambda: self.globalQuality(400))
-        globalQualityMenu.addAction(bluerayQualityAction)
-        highQualityAction = QAction("超清", self, triggered=lambda: self.globalQuality(250))
-        globalQualityMenu.addAction(highQualityAction)
-        lowQualityAction = QAction("流畅", self, triggered=lambda: self.globalQuality(80))
-        globalQualityMenu.addAction(lowQualityAction)
-        onlyAudio = QAction("仅播声音", self, triggered=lambda: self.globalQuality(-1))
-        globalQualityMenu.addAction(onlyAudio)
-        globalAudioMenu = self.optionMenu.addMenu("全局音效 ►")
-        audioOriginAction = QAction("原始音效", self, triggered=lambda: self.globalAudioChannel(0))
-        globalAudioMenu.addAction(audioOriginAction)
-        audioDolbysAction = QAction("杜比音效", self, triggered=lambda: self.globalAudioChannel(5))
-        globalAudioMenu.addAction(audioDolbysAction)
-        hardDecodeMenu = self.optionMenu.addMenu("解码方案 ►")
-        hardDecodeAction = QAction("硬解", self, triggered=lambda: self.setDecode(True))
-        hardDecodeMenu.addAction(hardDecodeAction)
-        softDecodeAction = QAction("软解", self, triggered=lambda: self.setDecode(False))
-        hardDecodeMenu.addAction(softDecodeAction)
-        startLiveSetting = self.optionMenu.addMenu("开播提醒 ►")
-        enableStartLive = QAction("打开", self, triggered=lambda: self.setStartLive(True))
-        startLiveSetting.addAction(enableStartLive)
-        disableStartLive = QAction("关闭", self, triggered=lambda: self.setStartLive(False))
-        startLiveSetting.addAction(disableStartLive)
-        cacheSizeSetting = QAction("缓存设置", self, triggered=self.openCacheSetting)
-        self.optionMenu.addAction(cacheSizeSetting)
-        danmuSettingAction = QAction("弹幕设置", self, triggered=self.openGlobalDanmuSetting)
-        self.optionMenu.addAction(danmuSettingAction)
+        self.optionMenu.addSeparator()
         controlPanelAction = QAction("显示 / 隐藏工作面板(H)", self, triggered=self.openControlPanel)
         self.optionMenu.addAction(controlPanelAction)
         self.fullScreenAction = QAction("全屏(F) / 退出(Esc)", self, triggered=self.fullScreen)
@@ -682,10 +394,8 @@ class MainWindow(WindowsFramelessMainWindow):
         self.versionMenu = RoundMenu("帮助", self)
         bilibiliAction = QAction("B站视频", self, triggered=self.openBilibili)
         self.versionMenu.addAction(bilibiliAction)
-        hotKeyAction = QAction("快捷键", self, triggered=self.openHotKey)
-        self.versionMenu.addAction(hotKeyAction)
-        versionAction = QAction("检查版本", self, triggered=self.openVersion)
-        self.versionMenu.addAction(versionAction)
+        aboutAction = QAction("快捷键与关于", self, triggered=self.openVersion)
+        self.versionMenu.addAction(aboutAction)
         otherDDMenu = self.versionMenu.addMenu("其他DD系列工具 ►")
         DDSubtitleAction = QAction("DD烤肉机", self, triggered=self.openDDSubtitle)
         otherDDMenu.addAction(DDSubtitleAction)
@@ -693,11 +403,11 @@ class MainWindow(WindowsFramelessMainWindow):
         otherDDMenu.addAction(DDThanksAction)
         progressText.setText("设置帮助菜单...")
 
-        self.payMenu = RoundMenu("开源和投喂", self)
+        self.versionMenu.addSeparator()
         githubAction = QAction("GitHub", self, triggered=self.openGithub)
-        self.payMenu.addAction(githubAction)
+        self.versionMenu.addAction(githubAction)
         feedAction = QAction("投喂作者", self, triggered=self.openFeed)
-        self.payMenu.addAction(feedAction)
+        self.versionMenu.addAction(feedAction)
         progressText.setText("设置关于菜单...")
 
         self.loginMenu = RoundMenu("B站账号", self)
@@ -722,6 +432,7 @@ class MainWindow(WindowsFramelessMainWindow):
 
         if self.config["checkUpdate"]:
             self.updateChecker()
+
 
     def setPlayer(self):
         for index, layoutConfig in enumerate(self.config["layout"]):
@@ -757,8 +468,26 @@ class MainWindow(WindowsFramelessMainWindow):
         videoWidget.quality = self.config["quality"][videoWidget.id % 16]
         videoWidget.audioChannel = self.config["audioChannel"][videoWidget.id % 16]
         videoWidget.setDanmakuBaseViewport(self._resolveDanmakuBaseViewport())
+        videoWidget.danmakuEvent.connect(self._recordDanmakuEvent)
         if videoWidget.top:
             videoWidget.closePopWindow.connect(self.closePopWindow)
+
+    def _recordDanmakuEvent(self, event):
+        if self.config.get("danmakuRecordEnabled", False):
+            try:
+                accepted = self.danmakuRecorder.append(event)
+                if not accepted and self.danmakuRecorder.dropped_count:
+                    count = self.danmakuRecorder.dropped_count
+                    if count == 1 or count % 100 == 0:
+                        logging.warning("弹幕记录队列已满，已丢弃 %d 条", count)
+                if self.danmakuRecorder.error is not None:
+                    self.config["danmakuRecordEnabled"] = False
+                    logging.error("弹幕记录已禁用：%s", self.danmakuRecorder.error)
+                    if not getattr(self, "_danmakuRecordErrorShown", False):
+                        self._danmakuRecordErrorShown = True
+                        info(self, "弹幕记录", "弹幕记录写入失败，已自动停用")
+            except Exception:
+                logging.exception("弹幕记录接收失败")
 
     def _iterVideoWidgets(self, include_popups=False):
         for videoWidget in self.videoWidgetList:
@@ -794,24 +523,6 @@ class MainWindow(WindowsFramelessMainWindow):
         self.popVideoWidgetList[index] = videoWidget
         return videoWidget
 
-    def _getCacheSetting(self):
-        if self.cacheSetting is None:
-            self.cacheSetting = CacheSetting()
-            self.cacheSetting.maxCacheEdit.setText(str(self.config["maxCacheSize"] // 1024000))
-            self.cacheSetting.savePathEdit.setText(self.config["saveCachePath"])
-            self.cacheSetting.setting.connect(self.setCache)
-        return self.cacheSetting
-
-    def _getVersionWindow(self):
-        if self.version is None:
-            self.version = Version()
-        return self.version
-
-    def _getHotKeyWindow(self):
-        if self.hotKey is None:
-            self.hotKey = HotKey()
-        return self.hotKey
-
     def _getStartLiveWindow(self):
         if self.startLiveWindow is None:
             self.startLiveWindow = StartLiveWindow()
@@ -838,31 +549,24 @@ class MainWindow(WindowsFramelessMainWindow):
         if not (0 <= fromID < MAX_WINDOWS) or not (0 <= toID < MAX_WINDOWS):
             logging.warning("exchangeMedia 忽略越界 id: from=%s to=%s", fromID, toID)
             return
+        # 配置与窗口一起迁移，保证重启后各槽位仍对应原来的可见状态。
+        for key in ("quality", "audioChannel", "volume", "volumeAmplify", "muted", "translator", "danmu"):
+            values = self.config.get(key)
+            if isinstance(values, list) and fromID < len(values) and toID < len(values):
+                values[fromID], values[toID] = values[toID], values[fromID]
         # 待交换的两个控件
         fromVideo, toVideo = self.videoWidgetList[fromID], self.videoWidgetList[toID]
         fromVideo.id, toVideo.id = toID, fromID  # 交换id
         fromVideo.topLabel.setText(fromVideo.topLabel.text().replace("窗口%s" % (fromID + 1), "窗口%s" % (toID + 1)))
         toVideo.topLabel.setText(toVideo.topLabel.text().replace("窗口%s" % (toID + 1), "窗口%s" % (fromID + 1)))
 
-        fromWidth, fromHeight = fromVideo.width(), fromVideo.height()
-        toWidth, toHeight = toVideo.width(), toVideo.height()
-        if 3 < abs(fromWidth - toWidth) or 3 < abs(
-            fromHeight - toHeight
-        ):  # 有主次关系的播放窗交换同时交换音量和弹幕设置
-            fromMuted = 2 if fromVideo.get_mute() else 1
-            toMuted = 2 if toVideo.get_mute() else 1
-            fromVolume, toVolume = fromVideo.get_volume(), toVideo.get_volume()
-            fromVideo.mediaMute(toMuted)  # 交换静音设置
-            fromVideo.setVolume(toVolume)  # 交换音量
-            toVideo.mediaMute(fromMuted)
-            toVideo.setVolume(fromVolume)
-
-            fromVideo.textSetting, toVideo.textSetting = toVideo.textSetting, fromVideo.textSetting  # 交换弹幕设置
-            for videoWidget in [fromVideo, toVideo]:
-                videoWidget.horiPercent = DISPLAY_RATIOS[videoWidget.textSetting[2]]
-                videoWidget.vertPercent = DISPLAY_RATIOS[videoWidget.textSetting[3]]
-                videoWidget.filters = videoWidget.textSetting[5].split(" ")
-                videoWidget.applyDanmuSettings()
+        # The room and all its runtime settings travel with the widget. Applying
+        # a second swap only for differently sized cells desynchronizes config.
+        for videoWidget in (fromVideo, toVideo):
+            videoWidget.horiPercent = DISPLAY_RATIOS[videoWidget.textSetting.horizontal_index]
+            videoWidget.vertPercent = DISPLAY_RATIOS[videoWidget.textSetting.vertical_index]
+            videoWidget.filters = videoWidget.textSetting.translate_filters.split(" ")
+            videoWidget.applyDanmuSettings()
 
         # 交换控件列表
         self.videoWidgetList[fromID], self.videoWidgetList[toID] = toVideo, fromVideo
@@ -906,6 +610,16 @@ class MainWindow(WindowsFramelessMainWindow):
         )
 
     def setDanmu(self):
+        # 只写入发出信号的播放器；遍历全部悬浮窗会让隐藏旧副本覆盖主层最新设置。
+        sender = self.sender()
+        if sender is None:
+            widgets = self.videoWidgetList
+        else:
+            widgets = [sender]
+        for videoWidget in widgets:
+            index = getattr(videoWidget, "id", -1) % MAX_WINDOWS
+            if 0 <= index < MAX_WINDOWS:
+                self.config["danmu"][index] = videoWidget.textSetting.to_config_list()
         self.configManager.save()
 
     def _resolveDanmakuBaseViewport(self):
@@ -921,38 +635,8 @@ class MainWindow(WindowsFramelessMainWindow):
             videoWidget.setDanmakuBaseViewport(viewport)
 
     def openGlobalDanmuSetting(self):
-        """打开全局弹幕设置（缓存复用，避免反复创建/销毁顶层窗口）"""
-        if not hasattr(self, "_globalDanmuPanel") or self._globalDanmuPanel is None:
-            panel = GlobalDanmuOption(self.config["danmu"][0], self.config["rollingDanmu"])
-            panel.syncBrowserSetting(self.config["danmu"][0])
-            panel.syncRollingSetting(self.config["rollingDanmu"])
-            # 连接信号
-            browser = panel.browserOptionWidget
-            rolling = panel.rollingOptionWidget
-            browser.opacitySlider.sliderValue.connect(self.setGlobalDanmuOpacity)
-            browser.horizontalCombobox.currentIndexChanged.connect(self.setGlobalHorizontalPercent)
-            browser.verticalCombobox.currentIndexChanged.connect(self.setGlobalVerticalPercent)
-            browser.translateCombobox.currentIndexChanged.connect(self.setGlobalTranslateBrowser)
-            browser.showEnterRoom.currentIndexChanged.connect(self.setGlobalShowEnterRoom)
-            browser.translateFitler.textChanged.connect(self.setGlobalTranslateFilter)
-            browser.fontSizeCombox.currentIndexChanged.connect(self.setGlobalFontSize)
-            rolling.opacitySlider.sliderValue.connect(self.setGlobalRollingDanmuOpacity)
-            rolling.displayAreaCombobox.currentIndexChanged.connect(self.setGlobalRollingDanmuDisplayArea)
-            rolling.fontSizeCombox.currentIndexChanged.connect(self.setGlobalRollingDanmuFontSize)
-            rolling.fontFamilyCombobox.currentTextChanged.connect(self.setGlobalRollingDanmuFontFamily)
-            rolling.speedSlider.valueChanged.connect(self.setGlobalRollingDanmuSpeed)
-            rolling.strokeWidthSlider.valueChanged.connect(self.setGlobalRollingDanmuStrokeWidth)
-            rolling.shadowEnabledCheckBox.toggled.connect(self.setGlobalRollingDanmuShadowEnabled)
-            rolling.shadowStrengthSlider.valueChanged.connect(self.setGlobalRollingDanmuShadowStrength)
-            rolling.topEnabledCheckBox.toggled.connect(self.setGlobalRollingDanmuTopEnabled)
-            rolling.bottomEnabledCheckBox.toggled.connect(self.setGlobalRollingDanmuBottomEnabled)
-            self._globalDanmuPanel = panel
-        else:
-            self._globalDanmuPanel.syncBrowserSetting(self.config["danmu"][0])
-            self._globalDanmuPanel.syncRollingSetting(self.config["rollingDanmu"])
-        self._globalDanmuPanel.show()
-        self._globalDanmuPanel.raise_()
-        self._globalDanmuPanel.activateWindow()
+        """All global danmaku controls share the same settings page and draft."""
+        self.openSettingsDialog(section="danmaku")
 
     def _applyDanmuIconTheme(self, dark=None):
         """"弹幕设置" 按钮图标用 Fluent 设置图标，随全局明暗主题自动适配。"""
@@ -993,10 +677,13 @@ class MainWindow(WindowsFramelessMainWindow):
 
     def popWindow(self, info):  # 悬浮窗播放
         id, roomID, quality, showMax, startWithDanmu = info
+        if not (0 <= id < len(self.videoWidgetList)) or str(roomID) in ("", "0"):
+            return
         logging.info("%s 进入悬浮窗模式, 弹幕?: %s" % (roomID, startWithDanmu))
         pop_video_widget = self._getOrCreatePopVideoWidget(id)
         pop_video_widget.roomID = roomID
-        pop_video_widget.quality = quality
+        source = self.videoWidgetList[id]
+        pop_video_widget.copyPlaybackSettingsFrom(source)
         # 恢复上次的悬浮窗位置（分辨率变化时 clamp 到可见区域），
         # 否则每次都在默认位置弹出，用户拖到别处后下次又回默认
         try:
@@ -1053,7 +740,7 @@ class MainWindow(WindowsFramelessMainWindow):
             videoWidget.mediaPlay(force, setUserPause=True)
 
     def globalMediaReload(self):
-        for videoWidget in self.videoWidgetList:
+        for videoWidget in self._iterVideoWidgets(include_popups=True):
             if not videoWidget.isHidden():
                 videoWidget.mediaReload()
 
@@ -1065,20 +752,18 @@ class MainWindow(WindowsFramelessMainWindow):
             force = 2
             self.volumeButton.setIcon(Icon(FluentIcon.MUTE))
         self.globalMuteToken = not self.globalMuteToken
-        for videoWidget in self.videoWidgetList:
+        for videoWidget in self._iterVideoWidgets(include_popups=True):
             videoWidget.mediaMute(force)
         self.config["muted"] = [force] * MAX_WINDOWS
 
     def globalSetVolume(self, value):
-        for videoWidget in self.videoWidgetList:
-            videoWidget.set_volume_direct(int(value * videoWidget.volumeAmplify))
-            videoWidget.volume = value
-            videoWidget.slider.setValue(value)
+        for videoWidget in self._iterVideoWidgets(include_popups=True):
+            videoWidget.setVolume(value)
         self.config["volume"] = [value] * MAX_WINDOWS
         self.config["globalVolume"] = value
 
     def globalMediaStop(self):
-        for videoWidget in self.videoWidgetList:
+        for videoWidget in self._iterVideoWidgets(include_popups=True):
             videoWidget.mediaStop()
 
     def setGlobalDanmuOpacity(self, value):
@@ -1181,8 +866,8 @@ class MainWindow(WindowsFramelessMainWindow):
 
     def globalQuality(self, quality):
         for videoWidget in self._iterVideoWidgets(include_popups=True):
+            videoWidget.quality = quality
             if not videoWidget.isHidden():  # 窗口没有被隐藏
-                videoWidget.quality = quality
                 videoWidget.mediaReload()
         self.config["quality"] = [quality] * MAX_WINDOWS
         self.configManager.save()
@@ -1195,8 +880,7 @@ class MainWindow(WindowsFramelessMainWindow):
 
     def setDecode(self, hardwareDecodeToken):
         for videoWidget in self._iterVideoWidgets(include_popups=True):
-            videoWidget.hardwareDecode = hardwareDecodeToken
-        self.globalMediaReload()
+            videoWidget.setHardwareDecode(hardwareDecodeToken)
         self.config["hardwareDecode"] = hardwareDecodeToken
         self.configManager.save()
 
@@ -1212,6 +896,10 @@ class MainWindow(WindowsFramelessMainWindow):
             dock.show()
             dock.raise_()
 
+    def _showNavigationMenu(self, route, menu):
+        button = self.navigationInterface.widget(route)
+        menu.popup(button.mapToGlobal(QPoint(0, button.height())))
+
     def openControlPanel(self):
         """H 键同时显示或隐藏控制台与卡片面板。"""
         should_show = not (self.controlDock.isVisible() and self.cardDock.isVisible())
@@ -1223,12 +911,10 @@ class MainWindow(WindowsFramelessMainWindow):
         self.controlBarLayoutToken = should_show
 
     def openVersion(self):
-        version_window = self._getVersionWindow()
-        version_window.hide()
-        version_window.show()
+        self.openSettingsDialog(section="about")
 
-    def openSettingsDialog(self):
-        """打开统一设置面板（非模态，缓存复用）"""
+    def openSettingsDialog(self, tab_index=None, *, section=None):
+        """打开统一设置面板（非模态，缓存复用）。"""
         if not hasattr(self, "_settingsDialog") or self._settingsDialog is None:
             self._settingsDialog = SettingsDialog(
                 self,
@@ -1238,6 +924,10 @@ class MainWindow(WindowsFramelessMainWindow):
                 layout_panel_fn=self.openLayoutSetting,
             )
             self._settingsDialog.applied.connect(self._applySettingsToWindows)
+        if section is None and isinstance(tab_index, int) and not isinstance(tab_index, bool):
+            section = {0: "playback", 1: "danmaku", 2: "cache", 3: "workspace", 4: "appearance", 5: "about"}.get(tab_index)
+        if section is not None:
+            self._settingsDialog.selectSection(section)
         self._settingsDialog.show()
         self._settingsDialog.raise_()
         self._settingsDialog.activateWindow()
@@ -1245,13 +935,23 @@ class MainWindow(WindowsFramelessMainWindow):
     def _applySettingsToWindows(self):
         """设置应用后：把新配置同步到所有播放窗口（音量/弹幕/滚动弹幕）
 
-        VideoWidget 的 textSetting/rollingSetting 是 config 对象的引用，
-        设置对话框修改后 applyDanmuSettings() 重读即可生效。"""
+        配置加载与播放器运行时对象是独立副本，因此这里显式同步。"""
         try:
             volume = self.config.get("globalVolume", 30)
             for video_widget in self._iterVideoWidgets(include_popups=True):
                 video_widget.setVolume(volume)
+                video_widget.setHardwareDecode(self.config.get("hardwareDecode", True))
+                index = video_widget.id % MAX_WINDOWS
+                video_widget.set_audio_channel(self.config["audioChannel"][index])
+                quality = self.config["quality"][index]
+                quality_changed = video_widget.quality != quality
+                video_widget.quality = quality
+                from app.danmaku.settings import DanmakuSettings
+                video_widget.textSetting = DanmakuSettings.from_config_list(self.config["danmu"][index])
+                video_widget.rollingSetting = dict(self.config.get("rollingDanmu", video_widget.rollingSetting))
                 video_widget.applyDanmuSettings()
+                if quality_changed and str(video_widget.roomID) not in ("", "0") and not video_widget.isHidden():
+                    video_widget.mediaReload()
         except Exception:
             logging.exception("应用设置到播放窗口失败")
 
@@ -1268,9 +968,8 @@ class MainWindow(WindowsFramelessMainWindow):
         QDesktopServices.openUrl(QUrl(r"https://www.bilibili.com/video/BV1Di4y1L7T2"))
 
     def openCacheSetting(self):
-        cache_setting = self._getCacheSetting()
-        cache_setting.hide()
-        cache_setting.show()
+        """缓存配置统一收敛到设置窗口，避免维护重复表单。"""
+        self.openSettingsDialog(section="playback")
 
     def openLoginPage(self):
         self.loginDialog.show()
@@ -1382,7 +1081,7 @@ class MainWindow(WindowsFramelessMainWindow):
         用 addWidget(selectable=False)：不可点击、颜色保持正常
         （disabled 的 QAction 会呈灰色，用户误以为登录异常）。
         """
-        label = QLabel(text)
+        label = BodyLabel(text)
         label.setContentsMargins(8, 2, 8, 2)
         label.setFixedHeight(24)  # 紧凑行高，避免信息项撑高整个菜单
         # 信息项撑满标准菜单宽度（登录信息是整行展示，文字宽会让菜单
@@ -1475,25 +1174,6 @@ class MainWindow(WindowsFramelessMainWindow):
         if uid:
             self.liverPanel.autoFetchFollows(str(uid))
 
-    def setCache(self, setting):
-        maxCache, savePath = setting
-        try:
-            intergerMaxCache = int(maxCache or "0")
-        except (TypeError, ValueError):  # 空输入/非法字符：按 0 处理并提示
-            intergerMaxCache = 0
-        if intergerMaxCache <= 0:
-            info(self, "大小错误", "缓存大小不能小于 1GB!", level="error")
-            return
-        self.config["maxCacheSize"] = intergerMaxCache * 1024000
-        self.config["saveCachePath"] = savePath
-        self.configManager.save()
-        info(self, "缓存设置更改", "设置成功 重启监控室后生效", level="success")
-
-    def openHotKey(self):
-        hotkey_window = self._getHotKeyWindow()
-        hotkey_window.hide()
-        hotkey_window.show()
-
     def openFeed(self):
         if self._pay is None:
             from app.ui.pay import pay
@@ -1571,7 +1251,8 @@ class MainWindow(WindowsFramelessMainWindow):
 
     def closeEvent(self, event):
         self.hide()
-        self.layoutSettingPanel.close()
+        if self.layoutSettingPanel is not None:
+            self.layoutSettingPanel.close()
         self.liverPanel.closeAddLiverRoomWidget()
         # 等待轮询线程退出后再继续 — 否则进程退出时线程阻塞在 HTTP 请求中
         # 会被强杀，触发原生 access violation 崩溃（FlClash 代理下尤为常见）
@@ -1590,21 +1271,36 @@ class MainWindow(WindowsFramelessMainWindow):
             videoWidget.mediaStop(deleteMedia=False)  # 不要清除播放窗记录
         _wait_threads = [vw.getMediaURL for vw in self._iterVideoWidgets(include_popups=True) if vw.getMediaURL.isRunning()]
         if _wait_threads:
-            _waiter = threading.Thread(target=lambda: [t.wait(3000) for t in _wait_threads], daemon=True)
-            _waiter.start()
-            _waiter.join(4000)
+            # QThread.wait 的单位是毫秒；逐个等待会放大退出延迟，且旧实现
+            # 把 join(4000) 当作 4 秒总预算却让线程内部最多等待数十秒。
+            deadline = time.monotonic() + 4.0
+            for thread in _wait_threads:
+                remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                if remaining <= 0:
+                    break
+                thread.wait(remaining)
         # 停止所有窗口的播放与周边线程（跳过 MPV free/terminate：
         # libmpv 销毁在播放中有已知死锁/崩溃，入口 TerminateProcess 硬退出保底）
         for videoWidget in self._iterVideoWidgets(include_popups=True):
-            videoWidget.shutdown(skip_mpv=True)
+            videoWidget.shutdown(skip_mpv=True, wait_timeout=0)
         for videoWidget in self._iterVideoWidgets(include_popups=True):
             videoWidget.close()
         self.saveDockLayout()
-        self.configManager.save_now()
-        event.accept()
+        try:
+            self.danmakuRecorder.close()
+        except (OSError, TimeoutError) as exc:
+            logging.error("关闭弹幕记录失败：%s", exc, exc_info=True)
+            self.config["danmakuRecordEnabled"] = False
+        finally:
+            self.configManager.save_now()
+            event.accept()
         _hard_exit()
 
     def openLayoutSetting(self):
+        if self.layoutSettingPanel is None:
+            self.layoutSettingPanel = LayoutSettingPanel()
+            self.layoutSettingPanel.layoutConfig.connect(self.changeLayout)
+        self.layoutSettingPanel.setCurrentLayout(self.config["layout"])
         self.layoutSettingPanel.show()
         self.layoutSettingPanel.raise_()
         self.layoutSettingPanel.activateWindow()
@@ -1649,52 +1345,57 @@ class MainWindow(WindowsFramelessMainWindow):
         if not layoutConfig:
             layoutConfig = list(layoutList[7])  # 损坏/空布局回退到标准四宫格
 
-        # 先完整摘除当前网格。旧实现只按旧布局长度反复移除 itemAt(0)，
-        # 当保存状态或前一次切换不完整时会留下幽灵播放器并与新网格重叠。
-        for videoWidget in self.videoWidgetList:
-            try:
-                videoWidget.mediaPlay(1)
-                videoWidget.hideTextBrowser()
-            except Exception:
-                logging.exception("暂停播放器 %s 时发生异常", videoWidget.id + 1)
-            self.mainLayout.removeWidget(videoWidget)
-            videoWidget.hide()
+        # Commit the grid in one paint cycle. Retained tiles keep their native
+        # surfaces and playback state; only tiles leaving the grid are paused.
+        container = self.mainLayout.parentWidget()
+        updates_enabled = container.updatesEnabled()
+        container.setUpdatesEnabled(False)
+        newly_visible = []
+        try:
+            for index, videoWidget in enumerate(self.videoWidgetList):
+                self.mainLayout.removeWidget(videoWidget)
+                if index < len(layoutConfig):
+                    if videoWidget.isHidden():
+                        newly_visible.append(videoWidget)
+                    continue
+                try:
+                    videoWidget.mediaPlay(1)
+                    videoWidget.hideTextBrowser()
+                except Exception:
+                    logging.exception("暂停播放器 %s 时发生异常", videoWidget.id + 1)
+                videoWidget.hide()
+                videoWidget.getMediaURL.recordToken = False
+                videoWidget.checkPlaying.stop()
 
-        # 先一次性提交纯 Qt 网格；弹幕窗和播放状态属于可失败的外围副作用，
-        # 不能在这里打断布局重建。
-        for index, (y, x, h, w) in enumerate(layoutConfig):
-            videoWidget = self.videoWidgetList[index]
-            self.mainLayout.addWidget(videoWidget, y, x, h, w)
-            videoWidget.show()
-
-        for videoWidget in self.videoWidgetList[len(layoutConfig) :]:
-            videoWidget.getMediaURL.recordToken = False
-            videoWidget.checkPlaying.stop()
-
-        # 清除旧布局留下的行列 stretch/minimum，保证从 5 列切回 1/2 列时
-        # 播放器重新均分整个播放台，而不是挤在左上角。
-        for row in range(self.mainLayout.rowCount()):
-            self.mainLayout.setRowStretch(row, 0)
-            self.mainLayout.setRowMinimumHeight(row, 0)
-        for column in range(self.mainLayout.columnCount()):
-            self.mainLayout.setColumnStretch(column, 0)
-            self.mainLayout.setColumnMinimumWidth(column, 0)
-        occupied_rows = {y + offset for y, _x, h, _w in layoutConfig for offset in range(h)}
-        occupied_columns = {x + offset for _y, x, _h, w in layoutConfig for offset in range(w)}
-        for row in occupied_rows:
-            self.mainLayout.setRowStretch(row, 1)
-        for column in occupied_columns:
-            self.mainLayout.setColumnStretch(column, 1)
+            for row in range(self.mainLayout.rowCount()):
+                self.mainLayout.setRowStretch(row, 0)
+                self.mainLayout.setRowMinimumHeight(row, 0)
+            for column in range(self.mainLayout.columnCount()):
+                self.mainLayout.setColumnStretch(column, 0)
+                self.mainLayout.setColumnMinimumWidth(column, 0)
+            for index, (y, x, h, w) in enumerate(layoutConfig):
+                videoWidget = self.videoWidgetList[index]
+                self.mainLayout.addWidget(videoWidget, y, x, h, w)
+                videoWidget.show()
+                for row in range(y, y + h):
+                    self.mainLayout.setRowStretch(row, 1)
+                for column in range(x, x + w):
+                    self.mainLayout.setColumnStretch(column, 1)
+            self.mainLayout.activate()
+        finally:
+            container.setUpdatesEnabled(updates_enabled)
 
         self.config["layout"] = [tuple(item) for item in layoutConfig]
         self._applyDanmakuBaseViewport()
 
-        for videoWidget in self.videoWidgetList[: len(layoutConfig)]:
+        for videoWidget in newly_visible:
             if videoWidget.roomID == "0":
                 continue
             try:
+                # Leaving the layout adds an internal pause independently of
+                # the user's pause; always clear that suspension on return.
+                videoWidget.mediaPlay(2)
                 if not videoWidget.userPause:
-                    videoWidget.mediaPlay(2)
                     if videoWidget._mpv is not None and videoWidget.liveStatus == 1:
                         videoWidget.checkPlaying.start(3000)
                 if videoWidget.textSetting[0]:
@@ -1715,9 +1416,9 @@ class MainWindow(WindowsFramelessMainWindow):
             else:
                 self.showNormal()
             apply_fullscreen_style(self, False)
-            self.optionMenu.menuAction().setVisible(True)
-            self.versionMenu.menuAction().setVisible(True)
-            self.payMenu.menuAction().setVisible(True)
+            self.navigationInterface.show()
+            self.titleBar.show()
+            self.setContentsMargins(0, self.titleBar.height(), 0, 0)
             control_visible, cards_visible = getattr(self, "_dockVisibilityBeforeFullscreen", (True, True))
             self.controlDock.setVisible(control_visible)
             self.cardDock.setVisible(cards_visible)
@@ -1732,9 +1433,9 @@ class MainWindow(WindowsFramelessMainWindow):
             self.cardDock.hide()
             apply_fullscreen_style(self, True)
             self.maximumToken = self.isMaximized()
-            self.optionMenu.menuAction().setVisible(False)
-            self.versionMenu.menuAction().setVisible(False)
-            self.payMenu.menuAction().setVisible(False)
+            self.navigationInterface.hide()
+            self.titleBar.hide()
+            self.setContentsMargins(0, 0, 0, 0)
             for videoWidget in self.videoWidgetList:
                 videoWidget.fullScreen = True
             self.showFullScreen()
@@ -1745,21 +1446,27 @@ class MainWindow(WindowsFramelessMainWindow):
         logging.info("save Window layout.")
 
     def resetDockLayout(self):
-        """把两个工作面板恢复到默认左右停靠位置并立即保存。"""
+        """恢复默认工作区：上方左控制台、上方右卡片、下方播放台。"""
         if self.isFullScreen():
             self.fullScreen()
         for dock in (self.controlDock, self.cardDock):
             dock.setFloating(False)
             dock.show()
-        self.addDockWidget(Qt.LeftDockWidgetArea, self.controlDock)
-        self.addDockWidget(Qt.RightDockWidgetArea, self.cardDock)
-        self.resizeDocks([self.controlDock, self.cardDock], [220, 380], Qt.Horizontal)
+        self.addDockWidget(Qt.TopDockWidgetArea, self.controlDock)
+        self.addDockWidget(Qt.TopDockWidgetArea, self.cardDock)
+        self.splitDockWidget(self.controlDock, self.cardDock, Qt.Horizontal)
+        self.resizeDocks([self.controlDock, self.cardDock], [320, 900], Qt.Horizontal)
+        self.resizeDocks([self.controlDock, self.cardDock], [238, 238], Qt.Vertical)
         self.controlBarLayoutToken = True
+        self.config["dockLayoutVersion"] = 2
         self.saveDockLayout()
         self.configManager.save()
         logging.info("restore default Dock layout.")
 
     def loadDockLayout(self):
+        if not self.config.get("windowState") or int(self.config.get("dockLayoutVersion", 0)) < 2:
+            self.resetDockLayout()
+            return
         if "geometry" in self.config:
             geometry = QByteArray().fromBase64(self.config["geometry"].encode("ASCII"))
             self.restoreGeometry(geometry)
@@ -1803,23 +1510,39 @@ class MainWindow(WindowsFramelessMainWindow):
 
     def closePopWindow(self, info):
         id, roomID = info
+        if not (MAX_WINDOWS <= id < MAX_WINDOWS * 2):
+            logging.warning("closePopWindow 忽略越界 id=%s", id)
+            return
+        slot = id - MAX_WINDOWS
         # 保存悬浮窗位置（关闭时），下次弹出恢复到同一位置
         try:
-            pop = self.popVideoWidgetList[id - 16] if 16 <= id < 16 + len(self.popVideoWidgetList) else None
+            pop = self.popVideoWidgetList[slot] if slot < len(self.popVideoWidgetList) else None
             if pop is not None and pop.isVisible():
                 self.config["popupGeometry"] = str(pop.saveGeometry().toBase64(), "ASCII")
         except Exception:
             pass
         # 房间号有效
-        if not self.videoWidgetList[id - 16].isHidden() and roomID != "0" and roomID:
-            self.videoWidgetList[id - 16].roomID = roomID
-            self.videoWidgetList[id - 16].mediaReload()
-            self.config["player"][id - 16] = roomID
+        if not self.videoWidgetList[slot].isHidden() and roomID != "0" and roomID:
+            popup = self.popVideoWidgetList[slot] if slot < len(self.popVideoWidgetList) else None
+            if popup is not None:
+                target = self.videoWidgetList[slot]
+                target.copyPlaybackSettingsFrom(popup)
+                self.config["volume"][slot] = target.volume
+                self.config["volumeAmplify"][slot] = target.volumeAmplify
+                self.config["audioChannel"][slot] = target.audioChannel
+                self.config["quality"][slot] = target.quality
+                self.config["muted"][slot] = 2 if target.muted else 1
+                self.config["danmu"][slot] = target.textSetting.to_config_list()
+            self.videoWidgetList[slot].roomID = roomID
+            self.videoWidgetList[slot].mediaReload()
+            self.config["player"][slot] = roomID
             self.liverPanel.updatePlayingStatus(self.config["player"])
             self.configManager.save()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape or event.key() == Qt.Key_F:
+        if event.key() == Qt.Key_Escape and self.isFullScreen():
+            self.fullScreen()
+        elif event.key() == Qt.Key_F:
             self.fullScreen()
         elif event.key() == Qt.Key_H:
             self.openControlPanel()

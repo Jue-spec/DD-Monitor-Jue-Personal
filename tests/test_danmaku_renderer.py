@@ -24,6 +24,31 @@ def _wait_until(qapp, predicate, timeout=10.0):
     assert predicate()
 
 
+def test_reapplying_density_preserves_current_bullets(qapp):
+    renderer = DanmakuRenderer()
+    renderer.setViewportSize(800, 600)
+    renderer.addDanmaku("preserve existing bullet")
+    _wait_until(qapp, lambda: renderer.activeCount() == 1)
+    renderer.setDenseLevel(0)
+    assert renderer.activeCount() == 1
+    renderer.setDenseLevel(1)
+    assert renderer.activeCount() == 0
+
+
+def test_fixed_and_scrolling_messages_do_not_share_vertical_space(qapp):
+    from app.danmaku.renderer import DanmakuItemData
+
+    for first, second in (("top", "scroll"), ("scroll", "top")):
+        renderer = DanmakuRenderer()
+        renderer.setViewportSize(800, 600)
+        sprite = renderer._image_cache.get_or_create("readable", "#FFFFFF", renderer._style)
+        renderer._place_item(DanmakuItemData("readable", kind=first), sprite)
+        renderer._place_item(DanmakuItemData("readable", kind=second), sprite)
+        assert renderer.activeCount() == 2
+        a, b = renderer._active
+        assert a.y + a.height <= b.y or b.y + b.height <= a.y
+
+
 class TestFilters:
     def test_empty_text_filter(self):
         f = EmptyTextFilter()
@@ -64,6 +89,37 @@ class TestFilters:
 
 
 class TestImageCache:
+    def test_high_dpi_ink_is_scaled_once_without_clipping(self, qapp):
+        from app.danmaku.renderer import DanmakuStyle
+
+        def ink_bounds(image):
+            points = [(x, y) for y in range(image.height()) for x in range(image.width())
+                      if image.pixelColor(x, y).alpha() > 16]
+            xs, ys = zip(*points)
+            return min(xs), min(ys), max(xs), max(ys)
+
+        cache = DanmakuImageCache()
+        one = cache.get_or_create("Wide glyphs", "#FFFFFF", DanmakuStyle(device_pixel_ratio=1))
+        two = cache.get_or_create("Wide glyphs", "#FFFFFF", DanmakuStyle(device_pixel_ratio=2))
+        one_bounds, two_bounds = ink_bounds(one.image), ink_bounds(two.image)
+        for first, second in zip(one_bounds, two_bounds):
+            assert abs(second / 2 - first) <= 1
+        assert two_bounds[2] < two.image.width() - 2
+        assert two_bounds[3] < two.image.height() - 2
+
+    def test_device_pixel_ratio_keeps_logical_size_and_scales_texture(self, qapp):
+        from app.danmaku.renderer import DanmakuStyle
+
+        cache = DanmakuImageCache(max_items=32)
+        one = cache.get_or_create("DPR", "#FFFFFF", DanmakuStyle(device_pixel_ratio=1.0))
+        two = cache.get_or_create("DPR", "#FFFFFF", DanmakuStyle(device_pixel_ratio=2.0))
+        assert two.width == one.width
+        assert two.height == one.height
+        assert two.image.devicePixelRatio() == 2.0
+        assert two.image.width() == one.image.width() * 2
+        assert two.image.height() == one.image.height() * 2
+        assert two.image.sizeInBytes() >= one.image.sizeInBytes() * 3
+
     def test_same_key_returns_same_sprite(self, qapp):
         from app.danmaku.renderer import DanmakuStyle
 
@@ -115,6 +171,17 @@ class TestImageCache:
 
 
 class TestRendererLifecycle:
+    def test_dpr_change_cancels_old_sprite_callbacks(self, qapp):
+        renderer = DanmakuRenderer()
+        renderer.setViewportSize(800, 600)
+        renderer.addDanmaku("old")
+        renderer.setDevicePixelRatio(2.0)
+        for _ in range(30):
+            qapp.processEvents()
+            time.sleep(0.005)
+        assert renderer.activeCount() == 0
+        assert renderer._style.device_pixel_ratio == 2.0
+
     def test_add_structured_event(self, qapp):
         renderer = DanmakuRenderer()
         renderer.setViewportSize(800, 600)

@@ -86,6 +86,27 @@ class TestRollLayout:
         slow = layout2.allocate(now, 200, 40, 10.0)
         assert fast.speed > slow.speed
 
+    def test_duration_controls_crossing_time_for_short_and_long_text(self):
+        layout = self._layout(width=1000)
+        now = 10.0
+        short = layout.allocate(now, 100, 40, 12.0)
+        assert short is not None
+        layout.reset()
+        long = layout.allocate(now, 600, 40, 12.0)
+        assert long is not None
+        # Both sprites arrive at x=0 at their requested duration; the longer
+        # sprite needs a higher speed only because it has a longer path.
+        assert short.start_x - short.speed * 12.0 == -100.0
+        assert long.start_x - long.speed * 12.0 == -600.0
+        assert long.speed > short.speed
+
+    def test_speed_factor_preserves_duration_ratio(self):
+        layout = self._layout(width=800)
+        layout.setSpeedFactor(1.5)
+        placement = layout.allocate(0.0, 200, 40, 10.0)
+        assert placement is not None
+        assert placement.speed == (800 + 200) / 10.0 * 1.5
+
     def test_configure_reset(self):
         layout = self._layout()
         now = time.monotonic()

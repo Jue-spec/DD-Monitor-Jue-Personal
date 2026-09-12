@@ -97,6 +97,7 @@ class DanmakuEvent:
     medal_name: str = ""
     medal_level: int = 0
     guard_level: int = 0
+    source: str = "live"
     is_translation: bool = False
 
     def __post_init__(self):
@@ -143,6 +144,7 @@ class DanmakuEvent:
         object.__setattr__(self, "medal_name", str(self.medal_name or ""))
         object.__setattr__(self, "medal_level", _nonnegative_int(self.medal_level))
         object.__setattr__(self, "guard_level", _nonnegative_int(self.guard_level))
+        object.__setattr__(self, "source", str(self.source or "live").strip().lower())
         object.__setattr__(self, "is_translation", bool(self.is_translation))
 
     @property

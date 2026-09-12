@@ -121,6 +121,7 @@ class DanmakuEventModel(QAbstractListModel):
         return accepted
 
     def flush_pending(self):
+        self._flush_timer.stop()
         if not self._pending:
             self._report_dropped_count()
             return 0
@@ -252,8 +253,9 @@ class DanmakuFilterProxyModel(QSortFilterProxyModel):
         source = self.sourceModel()
         if source is None:
             return False
-        index = source.index(source_row, 0, source_parent)
-        event = index.data(DanmakuRole.EVENT)
+        # This proxy consumes our event model. Avoid two Qt/Python crossings
+        # per row when a search rescans thousands of records.
+        event = source.event_at(source_row)
         if not isinstance(event, DanmakuEvent):
             return False
 

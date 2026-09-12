@@ -16,4 +16,4 @@ DISPLAY_RATIOS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 # 弹幕配置默认值（兼容旧 config.json list 格式）
 # 索引: [0=enabled, 1=opacity, 2=horiz_idx, 3=vert_idx, 4=translate_mode,
 #        5=filters, 6=font_size, 7=enter_room, 8=rolling_enabled]
-DEFAULT_DANMU_CONFIG = [True, 50, 1, 7, 0, "【 [ {", 10, 0, True]
+DEFAULT_DANMU_CONFIG = [True, 82, 3, 6, 0, "【 [ {", 10, 0, True]

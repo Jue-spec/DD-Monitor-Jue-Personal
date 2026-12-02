@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
+# Modified for DD Monitor Jue Personal on 2026-12-02. See JUE-PERSONAL.md.
 """MPV render API + QOpenGLWidget 集成。"""
 
 import logging
 
-from PySide6.QtCore import QByteArray, QMetaObject, QPoint, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QByteArray, QEvent, QMetaObject, QPoint, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QOpenGLContext, QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication
@@ -11,8 +12,11 @@ from PySide6.QtWidgets import QApplication
 
 class MpvGLWidget(QOpenGLWidget):
     rightClicked = Signal(object)
-    leftClicked = Signal()
+    dragReleased = Signal(QPoint)
+    dragHovered = Signal(QPoint)
+    dragEnded = Signal()
     doubleClicked = Signal()
+    clicked = Signal()
 
     def __init__(self, danmaku_renderer=None, parent=None):
         super().__init__(parent)
@@ -26,6 +30,9 @@ class MpvGLWidget(QOpenGLWidget):
         self._left_press_pos = QPoint()
         self._left_pressed = False
         self._left_drag_emitted = False
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.timeout.connect(self.clicked.emit)
         self._danmaku_timer = QTimer(self)
         self._danmaku_timer.setInterval(16)
         self._danmaku_timer.timeout.connect(self._on_danmaku_tick)
@@ -202,23 +209,42 @@ class MpvGLWidget(QOpenGLWidget):
 
     def mouseMoveEvent(self, event):
         if self._left_pressed and not (event.buttons() & Qt.LeftButton):
-            self._left_pressed = False
-            self._left_drag_emitted = False
-        if self._left_pressed and (event.buttons() & Qt.LeftButton) and not self._left_drag_emitted:
-            current_pos = event.position().toPoint()
-            if (current_pos - self._left_press_pos).manhattanLength() >= QApplication.startDragDistance():
+            self._endDrag()
+        if self._left_pressed:
+            distance = (event.position().toPoint() - self._left_press_pos).manhattanLength()
+            if self._left_drag_emitted or distance >= QApplication.startDragDistance():
                 self._left_drag_emitted = True
-                self.leftClicked.emit()
+                self.dragHovered.emit(event.globalPosition().toPoint())
         super().mouseMoveEvent(event)
 
+    def _endDrag(self):
+        dragging = getattr(self, "_left_drag_emitted", False)
+        self._left_pressed = False
+        self._left_drag_emitted = False
+        if dragging:
+            self.dragEnded.emit()
+
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._left_pressed = False
-            self._left_drag_emitted = False
+        if event.button() == Qt.LeftButton and self._left_pressed:
+            distance = (event.position().toPoint() - self._left_press_pos).manhattanLength()
+            dragging = self._left_drag_emitted or distance >= QApplication.startDragDistance()
+            self._endDrag()
+            if dragging:
+                self.dragReleased.emit(event.globalPosition().toPoint())
+            else:
+                self._click_timer.start(QApplication.doubleClickInterval())
         super().mouseReleaseEvent(event)
 
+    def event(self, event):
+        if event.type() in (QEvent.UngrabMouse, QEvent.Hide, QEvent.WindowDeactivate):
+            self._endDrag()
+        return super().event(event)
+
     def mouseDoubleClickEvent(self, event):
-        self.doubleClicked.emit()
+        if event.button() == Qt.LeftButton:
+            self._click_timer.stop()
+            self._endDrag()
+            self.doubleClicked.emit()
         super().mouseDoubleClickEvent(event)
 
     def closeEvent(self, event):

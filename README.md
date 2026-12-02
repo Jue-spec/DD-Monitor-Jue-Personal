@@ -1,3 +1,7 @@
+<!-- Modified for DD Monitor Jue Personal on 2026-12-02. -->
+
+> **DD Monitor Jue Personal** · [Fork changes and Windows setup](JUE-PERSONAL.md)
+
 # DD Monitor
 
 B站多窗口直播监控工具。基于 PySide6 和 MPV，支持同时观看最多 32 个直播间，实时弹幕显示，低资源占用。

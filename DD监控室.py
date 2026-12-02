@@ -1,3 +1,4 @@
+# Modified for DD Monitor Jue Personal on 2026-12-02. See JUE-PERSONAL.md.
 """
 DD监控室主界面进程 包含对所有子页面的初始化、排版管理
 同时卡片和播放窗口的交互需要通过主界面线程通信
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import * 	# QAction,QFileDialog
 from PySide6.QtGui import *		# QIcon,QPixmap
 from PySide6.QtCore import * 		# QSize
 from LayoutPanel import LayoutSettingPanel
+from LayoutConfig import FOUR_ROOM_LAYOUTS
 from VideoWidget_mpv import PushButton, Slider, VideoWidget, load_mpv_module
 from LiverSelect import LiverPanel
 from config_manager import ConfigManager, MAX_WINDOWS, WINDOW_CARD_WIDTH, DISPLAY_RATIOS
@@ -56,16 +58,6 @@ class CredentialRefreshWorker(QThread):
         except Exception as e:
             logging.exception('[LOGIN] 验证登录异常')
             self.failed.emit(str(e))
-
-
-class ControlWidget(QWidget):
-    heightValue = Signal(int)
-
-    def __init__(self):
-        super(ControlWidget, self).__init__()
-
-    def resizeEvent(self, QResizeEvent):
-        self.heightValue.emit(self.height())
 
 
 class ScrollArea(QScrollArea):
@@ -262,8 +254,17 @@ class MainWindow(QMainWindow):
         # ---- 主窗体控件 ----
         mainWidget = QWidget()
         self.setCentralWidget(mainWidget)
+        self.dropTargetOutline = QFrame(mainWidget)
+        self.dropTargetOutline.setObjectName('dropTargetOutline')
+        self.dropTargetOutline.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.dropTargetOutline.setStyleSheet(
+            'QFrame#dropTargetOutline { background: transparent; border: 4px solid #57dfba; }'
+        )
+        self.dropTargetOutline.hide()
         # Grid 布局
         self.mainLayout = QGridLayout(mainWidget)
+        self.focusedPlayer = None
+        self.selectedMainPlayer = None
         self.mainLayout.setSpacing(0)
         self.mainLayout.setContentsMargins(0, 0, 0, 0)
         self.layoutSettingPanel = LayoutSettingPanel()
@@ -316,12 +317,12 @@ class MainWindow(QMainWindow):
             logging.info("播放器设置完毕 %s / 16" % str(i + 1))
         # 设置所有播放器布局
         self.setPlayer()
+        self._setGridStretch(self.config['layout'])
 
         self.controlDock = DockWidget('控制条')
         self.controlDock.setFixedWidth(178)
         self.addDockWidget(Qt.TopDockWidgetArea, self.controlDock)
-        self.controlWidget = ControlWidget()
-        self.controlWidget.heightValue.connect(self.showAddButton)
+        self.controlWidget = QWidget()
         self.controlDock.setWidget(self.controlWidget)
         self.controlBarLayout = QGridLayout(self.controlWidget)
         self.globalPlayToken = True
@@ -361,23 +362,19 @@ class MainWindow(QMainWindow):
         self.controlBarLayout.addWidget(self.slider, 1, 1, 1, 3)
         progressText.setText('设置播放器控制...')
 
-        # 添加主播按钮
-        self.addButton = QPushButton('+')
-        self.addButton.setFixedSize(160, 90)
-        self.addButton.setStyleSheet('border:3px dotted #EEEEEE')
-        self.addButton.setFont(QFont('Arial', 24, QFont.Bold))
-        progressText.setText('设置添加控制...')
-        self.controlBarLayout.addWidget(self.addButton, 2, 0, 1, 4)
-        progressText.setText('设置全局控制...')
-
         self.scrollArea = ScrollArea()
         self.scrollArea.setStyleSheet('border-width:0px')
-        # self.scrollArea.setMinimumHeight(111)
+        self.addButton = QPushButton('添加直播间')
+        self.addButton.setToolTip('输入房号，多个房号用空格隔开')
+        self.addButton.setMinimumHeight(28)
+        cardContent = QWidget()
+        cardLayout = QHBoxLayout(cardContent)
+        cardLayout.setContentsMargins(0, 0, 8, 0)
+        cardLayout.addWidget(self.scrollArea, 1)
+        cardLayout.addWidget(self.addButton, 0, Qt.AlignVCenter)
         self.cardDock = DockWidget('卡片槽')
-        self.cardDock.setWidget(self.scrollArea)
+        self.cardDock.setWidget(cardContent)
         self.addDockWidget(Qt.TopDockWidgetArea, self.cardDock)
-
-        # self.controlBarLayout.addWidget(self.scrollArea, 3, 0, 1, 5)
 
         # 主播添加窗口
         self.liverPanel = LiverPanel(self.config['roomid'], application_path)
@@ -399,10 +396,10 @@ class MainWindow(QMainWindow):
         progressText.setText('设置主播选择控制...')
 
         # ---- 菜单设置 ----
+        self.viewMenu = self.menuBar().addMenu('观看')
+        self.quickLayoutMenu = self.menuBar().addMenu('布局')
         self.optionMenu = self.menuBar().addMenu('设置')
         self.controlBarLayoutToken = self.config['control']
-        layoutConfigAction = QAction('布局方式', self, triggered=self.openLayoutSetting)
-        self.optionMenu.addAction(layoutConfigAction)
         globalQualityMenu = self.optionMenu.addMenu('全局画质 ►')
         originQualityAction = QAction('原画', self, triggered=lambda: self.globalQuality(10000))
         globalQualityMenu.addAction(originQualityAction)
@@ -435,10 +432,7 @@ class MainWindow(QMainWindow):
         self.optionMenu.addAction(danmuSettingAction)
         startWithDanmuSetting = QAction('自动加载弹幕设置', self, triggered=self.openStartWithDanmuSetting)
         self.optionMenu.addAction(startWithDanmuSetting)
-        controlPanelAction = QAction('显示 / 隐藏控制条(H)', self, triggered=self.openControlPanel)
-        self.optionMenu.addAction(controlPanelAction)
         self.fullScreenAction = QAction('全屏(F) / 退出(Esc)', self, triggered=self.fullScreen)
-        self.optionMenu.addAction(self.fullScreenAction)
         exportConfig = QAction('导出预设', self, triggered=self.exportConfig)
         self.optionMenu.addAction(exportConfig)
         importConfig = QAction('导入预设', self, triggered=self.importConfig)
@@ -459,19 +453,52 @@ class MainWindow(QMainWindow):
         otherDDMenu.addAction(DDThanksAction)
         progressText.setText('设置帮助菜单...')
 
-        self.payMenu = self.menuBar().addMenu('开源和投喂')
+        self.payMenu = self.versionMenu.addMenu('开源与作者')
         githubAction = QAction('GitHub', self, triggered=self.openGithub)
         self.payMenu.addAction(githubAction)
         feedAction = QAction('投喂作者', self, triggered=self.openFeed)
         self.payMenu.addAction(feedAction)
         progressText.setText('设置关于菜单...')
 
-        self.loginMenu = self.menuBar().addMenu('B站账号')
+        self.optionMenu.addSeparator()
+        self.loginMenu = self.optionMenu.addMenu('B站账号')
         self.loginAction = QAction('扫码登录', self, triggered=self.openLoginPage)
         cached_uname = self.config.get('loginUserInfo', {}).get('uname', '')
         if self.config.get('sessionData') and cached_uname:
             self.loginAction.setText(f'账号管理 ({cached_uname})')
         self.loginMenu.addAction(self.loginAction)
+
+        self.allDanmuAction = QAction(self, triggered=self.toggleAllDanmu)
+        self.viewMenu.addAction(self.allDanmuAction)
+        self._createRollingDanmuSlider()
+        self._updateAllDanmuAction()
+
+        for name, layout in FOUR_ROOM_LAYOUTS.items():
+            self.quickLayoutMenu.addAction(
+                name, lambda checked=False, layout=layout: self.changeLayout(list(layout))
+            )
+        self.quickLayoutMenu.addSeparator()
+        self.quickLayoutMenu.addAction('全部布局…', self.openLayoutSetting)
+
+        self.followMainAction = QAction('弹幕跟随主屏', self)
+        self.followMainAction.setCheckable(True)
+        self.followMainAction.setChecked(self.config.get('followMainView', False))
+        self.followMainAction.toggled.connect(self.toggleFollowMain)
+        self.viewMenu.addAction(self.followMainAction)
+
+        self.controlVisibilityAction = QAction('显示控制条和卡片槽', self, triggered=self.openControlPanel)
+        self.viewMenu.addAction(self.controlVisibilityAction)
+        self.viewMenu.addSeparator()
+        self.viewMenu.addAction(self.fullScreenAction)
+
+        self.immersiveMode = False
+        self.immersiveAction = QAction('沉浸模式', self)
+        self.immersiveAction.setCheckable(True)
+        self.immersiveAction.toggled.connect(self.setImmersiveMode)
+        self.viewMenu.addAction(self.immersiveAction)
+        self.exitImmersiveShortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self.exitImmersiveShortcut.setEnabled(False)
+        self.exitImmersiveShortcut.activated.connect(lambda: self.immersiveAction.setChecked(False))
 
         # 鼠标和计时器
         self.oldMousePos = QPoint(0, 0)  # 初始化鼠标坐标
@@ -483,6 +510,8 @@ class MainWindow(QMainWindow):
         self.checkDanmmuProvider = CheckDanmmuProvider()
         self.checkDanmmuProvider.start()
         self.loadDockLayout()
+        self._setControlPanelsVisible(True)
+        self.applyMainViewOutput()
         logging.info('UI构造完毕')
 
         if self.config['checkUpdate']:
@@ -516,7 +545,9 @@ class MainWindow(QMainWindow):
         videoWidget.volumeChanged.connect(self.volumeChanged)
         videoWidget.addMedia.connect(self.addMedia)
         videoWidget.deleteMedia.connect(self.deleteMedia)
-        videoWidget.exchangeMedia.connect(self.exchangeMedia)
+        videoWidget.playerDropped.connect(self.dropPlayerAt)
+        videoWidget.playerDragHovered.connect(self.previewPlayerDrop)
+        videoWidget.playerDragEnded.connect(self.dropTargetOutline.hide)
         videoWidget.changeQuality.connect(self.setQuality)
         videoWidget.setDanmu.connect(self.setDanmu)
         videoWidget.popWindow.connect(self.popWindow)
@@ -530,6 +561,9 @@ class MainWindow(QMainWindow):
         videoWidget.setDanmakuBaseViewport(self._resolveDanmakuBaseViewport())
         if videoWidget.top:
             videoWidget.closePopWindow.connect(self.closePopWindow)
+        else:
+            videoWidget.mainViewRequested.connect(lambda: self.promoteMainView(videoWidget))
+            videoWidget.focusViewRequested.connect(lambda: self.toggleFocusView(videoWidget))
 
     def _iterVideoWidgets(self, include_popups=False):
         for videoWidget in self.videoWidgetList:
@@ -556,6 +590,7 @@ class MainWindow(QMainWindow):
                                   credential=self.config['credential'])
         self._connectVideoWidget(videoWidget)
         self.popVideoWidgetList[index] = videoWidget
+        self.applyMainViewOutput()
         return videoWidget
 
     def _getCacheSetting(self):
@@ -584,58 +619,50 @@ class MainWindow(QMainWindow):
     def addMedia(self, info):  # 窗口 房号
         id, roomID = info
         self.config['player'][id] = roomID
+        self.applyMainViewOutput()
         self.liverPanel.updatePlayingStatus(self.config['player'])
         self.configManager.save()
 
     def deleteMedia(self, id):
         self.config['player'][id] = 0
+        self.applyMainViewOutput()
         self.liverPanel.updatePlayingStatus(self.config['player'])
         self.configManager.save()
 
-    def exchangeMedia(self, info):  # 交换播放窗口的函数
-        fromID, fromRoomID, toID, toRoomID = info  # 交换数据
-        # 待交换的两个控件
-        fromVideo, toVideo = self.videoWidgetList[fromID], self.videoWidgetList[toID]
-        fromVideo.id, toVideo.id = toID, fromID  # 交换id
-        fromVideo.topLabel.setText(fromVideo.topLabel.text().replace(
-            '窗口%s' % (fromID + 1), '窗口%s' % (toID + 1)))
-        toVideo.topLabel.setText(toVideo.topLabel.text().replace(
-            '窗口%s' % (toID + 1), '窗口%s' % (fromID + 1)))
+    def _playerDropTarget(self, source, globalPosition):
+        if self.focusedPlayer is not None:
+            return None
+        for target, player in enumerate(self.videoWidgetList[:len(self.config['layout'])]):
+            if target != source and not player.isHidden() and player.rect().contains(player.mapFromGlobal(globalPosition)):
+                return target
+        return None
 
-        fromWidth, fromHeight = fromVideo.width(), fromVideo.height()
-        toWidth, toHeight = toVideo.width(), toVideo.height()
-        if 3 < abs(fromWidth - toWidth) or 3 < abs(fromHeight - toHeight):  # 有主次关系的播放窗交换同时交换音量和弹幕设置
-            fromMuted = 2 if fromVideo.get_mute() else 1
-            toMuted = 2 if toVideo.get_mute() else 1
-            fromVolume, toVolume = fromVideo.get_volume(), toVideo.get_volume()
-            fromVideo.mediaMute(toMuted)  # 交换静音设置
-            fromVideo.setVolume(toVolume)  # 交换音量
-            toVideo.mediaMute(fromMuted)
-            toVideo.setVolume(fromVolume)
+    def previewPlayerDrop(self, source, globalPosition):
+        target = self._playerDropTarget(source, globalPosition)
+        if target is None:
+            self.dropTargetOutline.hide()
+            return
+        player = self.videoWidgetList[target]
+        origin = player.mapTo(self.centralWidget(), QPoint())
+        self.dropTargetOutline.setGeometry(QRect(origin, player.size()))
+        self.dropTargetOutline.show()
+        self.dropTargetOutline.raise_()
 
-            fromVideo.textSetting, toVideo.textSetting = toVideo.textSetting, fromVideo.textSetting  # 交换弹幕设置
-            for videoWidget in [fromVideo, toVideo]:
-                videoWidget.horiPercent = [
-                    0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0][videoWidget.textSetting[2]]
-                videoWidget.vertPercent = [
-                    0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0][videoWidget.textSetting[3]]
-                videoWidget.filters = videoWidget.textSetting[5].split(' ')
-                videoWidget.applyDanmuSettings()
+    def dropPlayerAt(self, source, globalPosition):
+        self.dropTargetOutline.hide()
+        target = self._playerDropTarget(source, globalPosition)
+        if target is not None:
+            self.swapPlayerPositions(source, target)
 
-        # 交换控件列表
-        self.videoWidgetList[fromID], self.videoWidgetList[toID] = toVideo, fromVideo
-        self.config['player'][toID] = fromRoomID  # 记录config
-        self.config['player'][fromID] = toRoomID
-        self.configManager.save()
-        # self.changeLayout(self.config['layout'])  # 刷新layout
-        # 用新的方法直接交换两个窗口
-        fromLayout, toLayout = self.config['layout'][fromID], self.config['layout'][toID]
-        y, x, h, w = fromLayout
-        self.mainLayout.addWidget(toVideo, y, x, h, w)
-        y, x, h, w = toLayout
-        self.mainLayout.addWidget(fromVideo, y, x, h, w)
-
-        # FIXME: 弹幕窗坐标在交换后需按比例重新计算，当前 deltaX/deltaY 定位不准确
+    def swapPlayerPositions(self, source, target):
+        layout = self.config['layout']
+        if self.focusedPlayer is not None or source == target:
+            return
+        if not (0 <= source < len(layout) and 0 <= target < len(layout)):
+            return
+        updated = list(layout)
+        updated[source], updated[target] = updated[target], updated[source]
+        self.changeLayout(updated)
 
     def clearLiverPanel(self):  # 清空卡片槽
         reply = QMessageBox.information(
@@ -644,7 +671,26 @@ class MainWindow(QMainWindow):
             self.liverPanel.deleteAll()
 
     def setDanmu(self):
+        if hasattr(self, 'allDanmuAction'):
+            self._updateAllDanmuAction()
         self.configManager.save()
+
+    def _updateAllDanmuAction(self):
+        enabled = any(
+            player.startWithDanmu
+            for player in self._iterVideoWidgets(include_popups=True)
+            if player.roomID not in ('0', '', 0, None) and not player.isHidden()
+        )
+        self.allDanmuAction.setText('关闭全部弹幕' if enabled else '开启全部弹幕')
+        return enabled
+
+    def toggleAllDanmu(self):
+        enabled = not self._updateAllDanmuAction()
+        self.config['startWithDanmu'] = enabled
+        for player in self._iterVideoWidgets(include_popups=True):
+            player._applyDanmuDisplayState(enabled, enabled, restart_thread=enabled,
+                                           active_only=True)
+        self.setDanmu()
 
     def _resolveDanmakuBaseViewport(self):
         screen = self.screen() or QGuiApplication.primaryScreen()
@@ -690,12 +736,6 @@ class MainWindow(QMainWindow):
         panel.show()
         panel.raise_()
         panel.activateWindow()
-
-    def showAddButton(self, height):
-        if height < 181:
-            self.addButton.hide()
-        else:
-            self.addButton.show()
 
     def setTranslator(self, info):
         id, token = info  # 窗口 同传显示布尔值
@@ -827,8 +867,55 @@ class MainWindow(QMainWindow):
             videoWidget.setRollingDanmuDisplayArea(index, emit_signal=False)
         self.configManager.save()
 
+    def _createRollingDanmuSlider(self):
+        playback = self.centralWidget()
+        self.rollingSizeOverlay = QFrame(playback)
+        self.rollingSizeOverlay.setObjectName('rollingSizeOverlay')
+        self.rollingSizeOverlay.setCursor(Qt.ArrowCursor)
+        self.rollingSizeOverlay.setStyleSheet(
+            'QFrame#rollingSizeOverlay { background: rgba(22, 26, 32, 225); border-radius: 6px; }'
+            'QFrame#rollingSizeOverlay QLabel { color: white; background: transparent; }'
+        )
+        layout = QHBoxLayout(self.rollingSizeOverlay)
+        layout.setContentsMargins(9, 4, 9, 4)
+        self.rollingSizeLabel = QLabel()
+        layout.addWidget(self.rollingSizeLabel)
+        self.rollingSizeSlider = QSlider(Qt.Horizontal)
+        self.rollingSizeSlider.setRange(5, 25)
+        self.rollingSizeSlider.setFixedWidth(105)
+        self.rollingSizeSlider.setAccessibleName('滚动弹幕字号')
+        self.rollingSizeSlider.setToolTip('拖动调整滚动弹幕字号')
+        layout.addWidget(self.rollingSizeSlider)
+        self._syncRollingDanmuSlider()
+        self.rollingSizeSlider.valueChanged.connect(
+            lambda size: self.setGlobalRollingDanmuFontSize(size - 5)
+        )
+        playback.installEventFilter(self)
+        self._positionRollingDanmuSlider()
+
+    def _positionRollingDanmuSlider(self):
+        overlay = self.rollingSizeOverlay
+        overlay.adjustSize()
+        playback = self.centralWidget()
+        overlay.move(max(0, playback.width() - overlay.width() - 12),
+                     max(0, playback.height() - overlay.height() - 10))
+        overlay.raise_()
+
+    def eventFilter(self, watched, event):
+        if watched is self.centralWidget() and event.type() == QEvent.Resize and hasattr(self, 'rollingSizeOverlay'):
+            self._positionRollingDanmuSlider()
+        return super().eventFilter(watched, event)
+
+    def _syncRollingDanmuSlider(self):
+        size = int(self.config['rollingDanmu']['font_size']) + 5
+        self.rollingSizeLabel.setText(f'弹幕字号 {size:02d}')
+        with QSignalBlocker(self.rollingSizeSlider):
+            self.rollingSizeSlider.setValue(size)
+        self._positionRollingDanmuSlider()
+
     def setGlobalRollingDanmuFontSize(self, index):
         self.config['rollingDanmu']['font_size'] = max(0, min(int(index), 20))
+        self._syncRollingDanmuSlider()
         for videoWidget in self._iterVideoWidgets(include_popups=True):
             videoWidget.setRollingDanmuFontSize(index, emit_signal=False)
         self.configManager.save()
@@ -900,19 +987,17 @@ class MainWindow(QMainWindow):
         self.config['showStartLive'] = token
 
     def openControlPanel(self):
-        if self.controlDock.isHidden() and self.cardDock.isHidden():
-            self.controlDock.show()
-            self.cardDock.show()
-            self.optionMenu.menuAction().setVisible(True)
-            self.versionMenu.menuAction().setVisible(True)
-            self.payMenu.menuAction().setVisible(True)
-        else:
-            self.controlDock.hide()
-            self.cardDock.hide()
-            self.optionMenu.menuAction().setVisible(False)
-            self.versionMenu.menuAction().setVisible(False)
-            self.payMenu.menuAction().setVisible(False)
-        self.controlBarLayoutToken = self.controlDock.isHidden()
+        if self.immersiveMode:
+            return
+        self._setControlPanelsVisible(self.controlDock.isHidden() or self.cardDock.isHidden())
+
+    def _setControlPanelsVisible(self, visible):
+        self.controlDock.setVisible(visible)
+        self.cardDock.setVisible(visible)
+        self.controlBarLayoutToken = visible
+        self.controlVisibilityAction.setText(
+            '隐藏控制条和卡片槽' if visible else '显示控制条和卡片槽'
+        )
 
     def openVersion(self):
         version_window = self._getVersionWindow()
@@ -944,8 +1029,7 @@ class MainWindow(QMainWindow):
         self.loginBrowser.show()
 
     def updateSessionData(self, sessionData):
-        logging.info(f'[LOGIN] updateSessionData: len={len(sessionData)}, '
-                     f'前20字符={sessionData[:20] if sessionData else "空"}')
+        logging.info(f'[LOGIN] updateSessionData: len={len(sessionData)}')
         if not sessionData:
             import traceback
             logging.warning('[LOGIN] *** sessionData 被清空！调用栈: ***\n'
@@ -1099,8 +1183,34 @@ class MainWindow(QMainWindow):
         self._pay.show()
         self._pay.thankToBoss.start()
 
+    def setImmersiveMode(self, enabled):
+        self.immersiveMode = enabled
+        self.exitImmersiveShortcut.setEnabled(enabled)
+        self.controlVisibilityAction.setEnabled(not enabled)
+        self.rollingSizeOverlay.setVisible(not enabled)
+        if enabled:
+            self.controlDock.hide()
+            self.cardDock.hide()
+            self.menuBar().hide()
+        else:
+            self.menuBar().show()
+            self._setControlPanelsVisible(True)
+            self._positionRollingDanmuSlider()
+
     def checkMousePos(self):
         newMousePos = QCursor.pos()
+        if self.immersiveMode and QApplication.activePopupWidget() is None:
+            cursor = self.mapFromGlobal(newMousePos)
+            menu = self.menuBar()
+            top = menu.sizeHint().height() if menu.isVisible() else 10
+            menu.setVisible(self.isActiveWindow() and 0 <= cursor.x() < self.width()
+                            and newMousePos.y() >= self.frameGeometry().top() and cursor.y() < top)
+            playbackCursor = self.centralWidget().mapFromGlobal(newMousePos)
+            sliderCorner = self.rollingSizeOverlay.geometry().adjusted(-16, -14, 12, 10)
+            self.rollingSizeOverlay.setVisible(
+                self.isActiveWindow() and
+                (sliderCorner.contains(playbackCursor) or self.rollingSizeSlider.isSliderDown())
+            )
         if newMousePos != self.oldMousePos:
             self.setCursor(Qt.ArrowCursor)  # 鼠标动起来就显示
             self.oldMousePos = newMousePos
@@ -1166,7 +1276,99 @@ class MainWindow(QMainWindow):
         self.layoutSettingPanel.hide()
         self.layoutSettingPanel.show()
 
+    def _setGridStretch(self, positions):
+        rows = max(row + height for row, _, height, _ in positions)
+        columns = max(column + width for _, column, _, width in positions)
+        for row in range(max(rows, self.mainLayout.rowCount())):
+            self.mainLayout.setRowStretch(row, int(row < rows))
+        for column in range(max(columns, self.mainLayout.columnCount())):
+            self.mainLayout.setColumnStretch(column, int(column < columns))
+
+    def _positionPlayers(self, positions):
+        for player in self.videoWidgetList[:len(self.config['layout'])]:
+            self.mainLayout.removeWidget(player)
+        for player, (row, column, height, width) in positions:
+            self.mainLayout.addWidget(player, row, column, height, width)
+        self._setGridStretch([position for _, position in positions])
+        self.mainLayout.activate()
+        for player, _ in positions:
+            player.moveTextBrowser()
+        self.rollingSizeOverlay.raise_()
+
+    def toggleFollowMain(self, enabled):
+        self.config['followMainView'] = enabled
+        if enabled and not self._updateAllDanmuAction():
+            self.toggleAllDanmu()
+        self.applyMainViewOutput()
+        self.configManager.save()
+
+    def applyMainViewOutput(self):
+        enabled = self.config.get('followMainView', False)
+        players = self.videoWidgetList[:len(self.config['layout'])]
+        active = [player for player in players if player.roomID not in ('0', '', 0, None)]
+        main = self.focusedPlayer
+        areas = [height * width for _, _, height, width in self.config['layout']]
+        fourEqualTiles = main is None and len(areas) == 4 and len(set(areas)) == 1
+        if enabled and not fourEqualTiles and main is None and active:
+            largest = areas.index(max(areas))
+            if areas.count(areas[largest]) == 1 and players[largest] in active:
+                main = players[largest]
+            elif self.selectedMainPlayer in active:
+                main = self.selectedMainPlayer
+            else:
+                main = active[0]
+        for player in self._iterVideoWidgets(include_popups=True):
+            state = player is main if enabled and not fourEqualTiles else None
+            if self.focusedPlayer is not None:
+                audioOverride = player is self.focusedPlayer
+            else:
+                audioOverride = True if player in active else None
+            player.setMainViewOutput(state, audioOverride=audioOverride)
+
+    def promoteMainView(self, player):
+        if self.focusedPlayer is not None or player.isHidden() or player.roomID in ('0', '', 0, None):
+            return
+        self.selectedMainPlayer = player
+        layout = self.config['layout']
+        index = self.videoWidgetList.index(player)
+        areas = [height * width for _, _, height, width in layout]
+        main = areas.index(max(areas))
+        if areas.count(areas[main]) != 1 or index == main:
+            self.applyMainViewOutput()
+            return
+        self.swapPlayerPositions(index, main)
+
+    def toggleFocusView(self, player):
+        if self.focusedPlayer is not None:
+            self.restoreFocusView()
+            return
+        self.focusedPlayer = player
+        for other in self.videoWidgetList[:len(self.config['layout'])]:
+            if other is not player:
+                other.hideTextBrowser()
+                other.hide()
+        self._positionPlayers([(player, (0, 0, 1, 1))])
+        self.applyMainViewOutput()
+
+    def restoreFocusView(self):
+        self.focusedPlayer = None
+        positions = list(zip(self.videoWidgetList, self.config['layout']))
+        self._positionPlayers(positions)
+        for player, _ in positions:
+            player.show()
+            if player.roomID not in ('0', '', 0, None):
+                player.showTextBrowser()
+        self.applyMainViewOutput()
+
     def changeLayout(self, layoutConfig):
+        if self.focusedPlayer is not None:
+            self.restoreFocusView()
+        if len(layoutConfig) == len(self.config['layout']):
+            self._positionPlayers(list(zip(self.videoWidgetList, layoutConfig)))
+            self.config['layout'] = layoutConfig
+            self.applyMainViewOutput()
+            self.configManager.save()
+            return
         for videoWidget in self.videoWidgetList:
             videoWidget.mediaPlay(1)  # 全部暂停
         for index, _ in enumerate(self.config['layout']):
@@ -1188,6 +1390,8 @@ class MainWindow(QMainWindow):
             videoWidget.getMediaURL.recordToken = False
             videoWidget.checkPlaying.stop()
         self.config['layout'] = layoutConfig
+        self._setGridStretch(layoutConfig)
+        self.applyMainViewOutput()
         self._applyDanmakuBaseViewport()
         self.configManager.save()
 
@@ -1196,6 +1400,9 @@ class MainWindow(QMainWindow):
         self.liverPanel.refreshPanel()
 
     def fullScreen(self):
+        if self.focusedPlayer is not None:
+            self.restoreFocusView()
+            return
         if self.isFullScreen():  # 退出全屏
             if self.maximumToken:
                 self.showMaximized()
@@ -1280,7 +1487,9 @@ class MainWindow(QMainWindow):
             self.configManager.save()
 
     def keyPressEvent(self, QKeyEvent):
-        if QKeyEvent.key() == Qt.Key_Escape or QKeyEvent.key() == Qt.Key_F:
+        if QKeyEvent.key() == Qt.Key_Escape and self.immersiveMode:
+            self.immersiveAction.setChecked(False)
+        elif QKeyEvent.key() == Qt.Key_Escape or QKeyEvent.key() == Qt.Key_F:
             self.fullScreen()  # 自动判断全屏状态并退出
         elif QKeyEvent.key() == Qt.Key_H:
             self.openControlPanel()
@@ -1290,6 +1499,7 @@ class MainWindow(QMainWindow):
     def addCoverToPlayer(self, info):  # 窗口 房号
         self.addMedia(info)
         self.videoWidgetList[info[0]].roomID = info[1]  # 修改房号
+        self.applyMainViewOutput()
         self.videoWidgetList[info[0]].mediaReload()  # 重载视频
 
     def refreshPlayerStatus(self, refreshIDList):  # 刷新直播状态发生变化的播放器

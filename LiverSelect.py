@@ -1,3 +1,4 @@
+# Modified for DD Monitor Jue Personal on 2026-12-02. See JUE-PERSONAL.md.
 """
 DD监控室主界面上方的控制条里的ScrollArea里面的卡片模块
 包含主播开播/下播检测和刷新展示 置顶排序 录制管理等功能
@@ -730,6 +731,7 @@ class AddLiverRoomWidget(QWidget):
         confirm = QPushButton('完成')
         confirm.setFixedHeight(28)
         confirm.clicked.connect(self.sendSelectedRoom)
+        self.roomEdit.returnPressed.connect(self.sendSelectedRoom)
         confirm.setStyleSheet('background-color:#3daee9')
         layout.addWidget(confirm, 0, 4, 1, 1)
 
@@ -786,7 +788,6 @@ class AddLiverRoomWidget(QWidget):
         followsPage = QWidget()
         followsLayout = QGridLayout(followsPage)
         followsLayout.setContentsMargins(0, 0, 0, 0)
-        followsLayout.addWidget(QLabel(), 0, 2, 1, 1)
         followsLayout.addWidget(QLabel('自动添加你关注的up直播间 （只能拉取最近关注的500名）'), 0, 3, 1, 3)
         self.uidEdit = QLineEdit()
         self.uidEdit.setPlaceholderText('请输入你的uid')
@@ -798,20 +799,23 @@ class AddLiverRoomWidget(QWidget):
         uidCheckButton.setStyleSheet('background-color:#3daee9')
         uidCheckButton.clicked.connect(self.checkFollows)  # 查询关注
         followsLayout.addWidget(uidCheckButton, 0, 1, 1, 1)
+        self.followNameSearch = QLineEdit()
+        self.followNameSearch.setPlaceholderText('搜索关注的主播名')
+        self.followNameSearch.setAccessibleName('搜索关注的主播名')
+        self.followNameSearch.setClearButtonEnabled(True)
+        followsLayout.addWidget(self.followNameSearch, 1, 0, 1, 6)
         self.followsTable = QTableWidget()
         self.followsTable.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.followsTable.verticalScrollBar().installEventFilter(self)
         self.followsTable.verticalHeader().sectionClicked.connect(self.followLiverAdd)
         self.followsTable.setColumnCount(3)
-        self.followsTable.setRowCount(500)
-        self.followsTable.setVerticalHeaderLabels(['添加'] * 500)
-        for i in range(500):
-            self.followsTable.setRowHeight(i, 40)
+        self.followsTable.verticalHeader().setDefaultSectionSize(40)
         self.followsTable.setHorizontalHeaderLabels(['主播名', '直播间标题', '直播间房号'])
         self.followsTable.setColumnWidth(0, 130)
         self.followsTable.setColumnWidth(1, 240)
         self.followsTable.setColumnWidth(2, 130)
-        followsLayout.addWidget(self.followsTable, 1, 0, 6, 6)
+        followsLayout.addWidget(self.followsTable, 2, 0, 6, 6)
+        self.followNameSearch.textChanged.connect(self._filterFollowTable)
         self.getFollows = GetFollows()
         self.getFollows.roomInfoSummary.connect(self.collectFollowLiverInfo)
         self.getFollows.roomInfoChunk.connect(self.collectFollowLiverChunk)
@@ -985,7 +989,7 @@ class AddLiverRoomWidget(QWidget):
 
     def sendSelectedRoom(self):
         self.closeEvent(None)
-        tmpList = self.roomEdit.text().strip().replace('\t', ' ').split(' ')
+        tmpList = self.roomEdit.text().split()
         roomList = {}
         for i in tmpList:
             if i.isnumeric():
@@ -1052,17 +1056,9 @@ class AddLiverRoomWidget(QWidget):
     def _fillFollowTable(self):
         sorted_info = sorted(self.followRoomInfo, key=lambda x: x[3] if len(x) > 3 else 0, reverse=True)
         self.followLiverList = []
-        row_count = max(len(sorted_info), 500)
         self.followsTable.clearContents()
-        self.followsTable.setColumnCount(3)
-        self.followsTable.setRowCount(row_count)
-        self.followsTable.setVerticalHeaderLabels(['添加'] * row_count)
-        for i in range(row_count):
-            self.followsTable.setRowHeight(i, 40)
-        self.followsTable.setHorizontalHeaderLabels(['主播名', '直播间标题', '直播间房号'])
-        self.followsTable.setColumnWidth(0, 130)
-        self.followsTable.setColumnWidth(1, 240)
-        self.followsTable.setColumnWidth(2, 130)
+        self.followsTable.setRowCount(len(sorted_info))
+        self.followsTable.setVerticalHeaderLabels(['添加'] * len(sorted_info))
         for y, line in enumerate(sorted_info):
             room_id = str(line[2]) if len(line) > 2 else ''
             self.followLiverList.append(room_id)
@@ -1077,20 +1073,25 @@ class AddLiverRoomWidget(QWidget):
                     self.followsTable.setItem(y, x, item)
                 except Exception:
                     logging.exception('关注列表添加失败')
+        self._filterFollowTable(self.followNameSearch.text())
+
+    def _filterFollowTable(self, text):
+        query = text.strip().casefold()
+        for row in range(self.followsTable.rowCount()):
+            name = self.followsTable.item(row, 0)
+            self.followsTable.setRowHidden(row, bool(query and (name is None or query not in name.text().casefold())))
 
     def collectFollowLiverInfo(self, info):
         self.followRoomInfo = list(info)
         self._fillFollowTable()
 
     def followLiverAdd(self, row):
-        try:
-            roomID = self.followLiverList[row]
-            addedRoomID = self.roomEdit.text()
-            if roomID not in addedRoomID:
-                addedRoomID += ' %s' % roomID
-                self.roomEdit.setText(addedRoomID)
-        except Exception:
-            logging.exception('关注列表添加失败')
+        if not 0 <= row < len(self.followLiverList) or self.followsTable.isRowHidden(row):
+            return
+        roomID = self.followLiverList[row]
+        selected = self.roomEdit.text().split()
+        if roomID and roomID not in selected:
+            self.roomEdit.setText(' '.join([*selected, roomID]))
 
 
 class CollectLiverInfo(QThread):
@@ -1390,6 +1391,8 @@ class LiverPanel(QWidget):
             self.addLiverRoomWidget.getHotLiver.start()
         self.addLiverRoomWidget.hide()
         self.addLiverRoomWidget.show()
+        self.addLiverRoomWidget.activateWindow()
+        self.addLiverRoomWidget.roomEdit.setFocus()
 
     def addLiverRoomList(self, roomDict):
         logging.debug("接收到新的主播列表")
@@ -1554,8 +1557,9 @@ class LiverPanel(QWidget):
         for topToken in [True, False]:
             for liveState in [1, 0, -1]:  # 按顺序添加正在直播的 没在直播的 还有错误的卡片
                 for cover in self.coverList:
-                    if cover.liveState == liveState and cover.topToken == topToken and cover.roomID != '0':  # 符合条件的卡片
-                        tmpList.append(cover)
+                    if cover.liveState != liveState or cover.topToken != topToken or cover.roomID == '0':
+                        continue
+                    tmpList.append(cover)
 
         for cnt, cover in enumerate(tmpList):
             self.layout.addWidget(cover, cnt // self.multiple, cnt % self.multiple)

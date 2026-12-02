@@ -1,3 +1,4 @@
+# Modified for DD Monitor Jue Personal on 2026-12-02. See JUE-PERSONAL.md.
 """
 DD监控室视频播放窗口 - MPV 内核版本
 使用 python-mpv 库直接播放直播流 URL，无需本地 FLV 缓存下载
@@ -138,19 +139,34 @@ class GetStreamURL(QThread):
         room = live.LiveRoom(int(self.roomID), credential=build_credential(self.credential, sessdata=self.sessionData))
         qn = qn_mapping.get(abs(self.quality), live.ScreenResolution.ORIGINAL)
         play_info = sync(room.get_room_play_info_v2(live_qn=qn))
-        stream = play_info['playurl_info']['playurl']['stream'][0]
-        format_info = stream['format'][0]
-        codec_info = format_info['codec'][0]
-        media_info = codec_info['audio_codecs'][0] if onlyAudio and codec_info.get('audio_codecs') else codec_info
-        base_url = media_info['base_url']
+        streams = play_info['playurl_info']['playurl']['stream']
+        formats = [
+            (fmt.get('format_name'), codec)
+            for stream in streams
+            for fmt in stream.get('format', [])
+            for codec in fmt.get('codec', [])
+        ]
+        if not onlyAudio:
+            formats.sort(key=lambda item: (
+                item[0] != 'fmp4',
+                item[1].get('codec_name') != 'avc',
+            ))
+
         stream_urls = []
         invalid_count = 0
-        for url_info in media_info.get('url_info', []):
-            stream_url = f"{url_info.get('host', '')}{base_url}{url_info.get('extra', '')}"
-            if _is_valid_stream_url(stream_url) and stream_url not in stream_urls:
-                stream_urls.append(stream_url)
-            else:
-                invalid_count += 1
+        for _, codec in formats:
+            audio_codecs = codec.get('audio_codecs', [])
+            media_info = audio_codecs[0] if onlyAudio and audio_codecs else codec
+            base_url = media_info.get('base_url', '')
+            if not base_url:
+                continue
+            for url_info in media_info.get('url_info', []):
+                stream_url = f"{url_info.get('host', '')}{base_url}{url_info.get('extra', '')}"
+                if _is_valid_stream_url(stream_url):
+                    if stream_url not in stream_urls:
+                        stream_urls.append(stream_url)
+                else:
+                    invalid_count += 1
         if not stream_urls:
             raise RuntimeError('未获取到可用直播流地址')
         if invalid_count > 0:
@@ -228,8 +244,6 @@ class VideoFrame(MpvGLWidget):
 
     def __init__(self, danmaku_renderer, parent=None):
         super(VideoFrame, self).__init__(danmaku_renderer=danmaku_renderer, parent=parent)
-        self.setAcceptDrops(True)
-
 
 
 class VideoWidget(QFrame):
@@ -241,7 +255,9 @@ class VideoWidget(QFrame):
     volumeChanged = Signal(list)
     addMedia = Signal(list)
     deleteMedia = Signal(int)
-    exchangeMedia = Signal(list)
+    playerDropped = Signal(int, QPoint)
+    playerDragHovered = Signal(int, QPoint)
+    playerDragEnded = Signal()
     setDanmu = Signal()
     setTranslator = Signal(list)
     changeQuality = Signal(list)
@@ -249,6 +265,8 @@ class VideoWidget(QFrame):
     popWindow = Signal(list)
     hideBarKey = Signal()
     fullScreenKey = Signal()
+    mainViewRequested = Signal()
+    focusViewRequested = Signal()
     muteExceptKey = Signal()
     closePopWindow = Signal(list)
 
@@ -285,6 +303,8 @@ class VideoWidget(QFrame):
         self.maxCacheSize = maxCacheSize
         self.saveCachePath = saveCachePath
         self.startWithDanmu = startWithDanmu
+        self.mainViewOutput = None
+        self.audioOverride = None
         self.retryTimes = 0
         self._mpv = None  # 延迟初始化
         self._stream_url = ''
@@ -351,12 +371,16 @@ class VideoWidget(QFrame):
         self.videoFrame = VideoFrame(self.scrollingDanmaku)
         self.videoFrame.setPlaybackActive(False)
         self.videoFrame.rightClicked.connect(self.rightMouseClicked)
-        self.videoFrame.leftClicked.connect(self.leftMouseClicked)
+        self.videoFrame.dragReleased.connect(self.dropPlayerAt)
+        self.videoFrame.dragHovered.connect(self.previewPlayerDrop)
+        self.videoFrame.dragEnded.connect(self.playerDragEnded.emit)
         self.videoFrame.doubleClicked.connect(self.doubleClick)
+        self.videoFrame.clicked.connect(self.mainViewRequested.emit)
         layout.addWidget(self.videoFrame, 0, 0, 12, 12)
 
         # 直播间标题
         self.topLabel = QLabel()
+        self.topLabel.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.topLabel.setFixedHeight(30)
         self.topLabel.setObjectName('frame')
         self.topLabel.setStyleSheet("background-color:#293038")
@@ -485,7 +509,7 @@ class VideoWidget(QFrame):
         self.scrollingDanmaku.setOpacity(rolling_opacity / 100.0)
         self.scrollingDanmaku.setFontFamily(str(self.rollingSetting.get('font_family', 'Microsoft YaHei')))
         self.scrollingDanmaku.setFontSize(overlay_font_size)
-        self.scrollingDanmaku.setDisplayArea(self._rollingDisplayRatio())
+        self.scrollingDanmaku.setDisplayArea(1.0 if self.mainViewOutput is True else self._rollingDisplayRatio())
         self.scrollingDanmaku.setDenseLevel(0)
         self.scrollingDanmaku.setSpeedFactor(self._rollingSpeedFactor())
         self.scrollingDanmaku.setStrokeWidth(self._rollingStrokeWidth())
@@ -566,9 +590,11 @@ class VideoWidget(QFrame):
         self.applyDanmuSettings()
 
     def isBrowserDanmuEnabled(self):
-        return bool(self.textSetting[0])
+        return bool(self.textSetting[0]) and self.mainViewOutput is None
 
     def isRollingDanmuEnabled(self):
+        if self.mainViewOutput is not None:
+            return self.mainViewOutput and self.startWithDanmu
         return bool(self.textSetting[8])
 
     def _rollingDisplayRatio(self):
@@ -577,8 +603,8 @@ class VideoWidget(QFrame):
         return [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0][index]
 
     def _currentDanmuDisplayMode(self):
-        browser_enabled = self.isBrowserDanmuEnabled()
-        rolling_enabled = self.isRollingDanmuEnabled()
+        browser_enabled = bool(self.textSetting[0])
+        rolling_enabled = bool(self.textSetting[8])
         if browser_enabled and rolling_enabled:
             return 0
         if browser_enabled:
@@ -589,12 +615,13 @@ class VideoWidget(QFrame):
         state_text = ['弹幕：全开', '弹幕：仅弹幕机', '弹幕：全关'][self._currentDanmuDisplayMode()]
         self.danmuButton.setToolTip(state_text)
 
-    def _applyDanmuDisplayState(self, browser_enabled, rolling_enabled, restart_thread=False):
+    def _applyDanmuDisplayState(self, browser_enabled, rolling_enabled, restart_thread=False, active_only=False):
         self.textSetting[0] = bool(browser_enabled)
         self.textSetting[8] = bool(rolling_enabled)
         self.startWithDanmu = self.textSetting[0] or self.textSetting[8]
 
-        if self.textSetting[0]:
+        active = self.roomID not in ('0', '', 0, None) and not self.isHidden()
+        if self.textSetting[0] and (active or not active_only):
             self.showTextBrowser()
         else:
             self.hideTextBrowser()
@@ -604,7 +631,7 @@ class VideoWidget(QFrame):
 
         if not self.startWithDanmu:
             self.stopDanmu()
-        elif restart_thread and self.roomID != '0':
+        elif restart_thread and self.roomID != '0' and (active or not active_only):
             self._restartDanmu()
 
         self.applyDanmuSettings()
@@ -773,6 +800,8 @@ class VideoWidget(QFrame):
             try:
                 idle = self._mpv.core_idle
                 if idle:
+                    if time.monotonic() - self._stream_started_at < 12:
+                        return False
                     if self._tryPlayNextStreamCandidate():
                         return
                     self.retryTimes += 1
@@ -806,6 +835,7 @@ class VideoWidget(QFrame):
             try:
                 self._stream_url = next_url
                 self.cacheName = next_url
+                self._stream_started_at = time.monotonic()
                 self._mpv.play(next_url)
                 self._applyVolume()
                 self.retryTimes = 0
@@ -966,42 +996,43 @@ class VideoWidget(QFrame):
         self._controls_hide_timer.start(120)
 
     def doubleClick(self):
-        if not self.top:
-            self.popWindow.emit(
-                [self.id, self.roomID, self.quality, True, self.startWithDanmu])
-            self.mediaStop()
+        if not self.top and self.roomID not in ('0', '', 0, None):
+            self.focusViewRequested.emit()
 
-    def leftMouseClicked(self):
-        drag = QDrag(self)
-        mimeData = QMimeData()
-        if self.top:
-            mimeData.setText('')
-        else:
-            mimeData.setText('exchange:%s:%s' % (self.id, self.roomID))
-        drag.setMimeData(mimeData)
-        drag.exec()
+    def previewPlayerDrop(self, globalPosition):
+        if not self.top and self.roomID not in ('0', '', 0, None):
+            self.playerDragHovered.emit(self.id, globalPosition)
 
-    def dragEnterEvent(self, QDragEnterEvent):
-        QDragEnterEvent.accept()
+    def dropPlayerAt(self, globalPosition):
+        if not self.top and self.roomID not in ('0', '', 0, None):
+            self.playerDropped.emit(self.id, globalPosition)
 
-    def dropEvent(self, QDropEvent):
-        if QDropEvent.mimeData().hasText:
-            text = QDropEvent.mimeData().text()
-            if 'roomID' in text:
-                self.stopDanmuMessage()
-                self.roomID = text.split(':')[1]
-                self.addMedia.emit([self.id, self.roomID])
-                self.mediaReload()
-                if self.textBrowser is not None:
-                    self.textBrowser.textBrowser.clear()
-                    self.textBrowser.transBrowser.clear()
-                    self.textBrowser.msgsBrowser.clear()
-            elif 'exchange' in text:
-                fromID, fromRoomID = text.split(':')[1:]
-                fromID = int(fromID)
-                if fromID != self.id:
-                    self.exchangeMedia.emit(
-                        [fromID, fromRoomID, self.id, self.roomID])
+    @staticmethod
+    def _droppedRoom(event):
+        mime = event.mimeData()
+        if mime.hasText():
+            prefix, _, room = mime.text().partition(':')
+            if prefix == 'roomID' and room.isdecimal():
+                return room
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._droppedRoom(event) is not None:
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        room = self._droppedRoom(event)
+        if room is None:
+            return
+        self.stopDanmuMessage()
+        self.roomID = room
+        self.addMedia.emit([self.id, self.roomID])
+        self.mediaReload()
+        if self.textBrowser is not None:
+            self.textBrowser.textBrowser.clear()
+            self.textBrowser.transBrowser.clear()
+            self.textBrowser.msgsBrowser.clear()
+        event.acceptProposedAction()
 
     def rightMouseClicked(self, event):
         menu = QMenu()
@@ -1031,6 +1062,7 @@ class VideoWidget(QFrame):
             ampActions[action] = amp_val
 
         if not self.top:
+            promote = menu.addAction('设为主屏')
             popWindow = menu.addAction('悬浮窗播放')
         else:
             opacityMenu = menu.addMenu('调节透明度 ►')
@@ -1073,7 +1105,9 @@ class VideoWidget(QFrame):
             self.volumeAmplify = ampActions[action]
             self._applyVolume()
         if not self.top:
-            if action == popWindow:
+            if action == promote:
+                self.mainViewRequested.emit()
+            elif action == popWindow:
                 self.popWindow.emit(
                     [self.id, self.roomID, self.quality, False, self.startWithDanmu])
                 self.mediaStop()
@@ -1103,13 +1137,31 @@ class VideoWidget(QFrame):
 
     # ==== 音量控制 ====
 
+    def setMainViewOutput(self, state, audioOverride=None):
+        self.audioOverride = audioOverride
+        if self.mainViewOutput == state:
+            self._applyVolume()
+            return
+        self.mainViewOutput = state
+        if state is None and self.startWithDanmu and not self.isHidden() and self.roomID not in ('0', '', 0, None):
+            self.showTextBrowser()
+        else:
+            self.hideTextBrowser()
+        self.scrollingDanmaku.reset()
+        self.applyDanmuSettings()
+        self._applyVolume()
+
     def _applyVolume(self):
         """应用音量和静音设置到 MPV"""
+        forcedAudio = self.audioOverride is True
+        muted = self.muted if self.audioOverride is None else not self.audioOverride
+        icon = QStyle.SP_MediaVolumeMuted if muted else QStyle.SP_MediaVolume
+        self.volumeButton.setIcon(self.style().standardIcon(icon))
         if self._mpv:
             try:
-                target_vol = int(self.volume * self.volumeAmplify)
-                self._mpv.volume = target_vol
-                self._mpv.mute = self.muted
+                volume = self.volume or (30 if forcedAudio else 0)
+                self._mpv.volume = int(volume * self.volumeAmplify)
+                self._mpv.mute = muted
             except Exception:
                 pass
 

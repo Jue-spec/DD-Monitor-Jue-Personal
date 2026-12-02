@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# Modified for DD Monitor Jue Personal on 2026-12-02. See JUE-PERSONAL.md.
 """
 B站扫码登录模块
 使用 B站 passport API 生成二维码，用户扫码后获取登录凭据
@@ -391,7 +392,6 @@ class QRLoginWidget(QWidget):
         if '%' in sessdata:
             from urllib.parse import unquote
             decoded = unquote(sessdata)
-            logging.info(f'[LOGIN] setSessionData: URL 解码 {sessdata[:30]}... → {decoded[:30]}...')
             sessdata = decoded
         self._sessdata = sessdata
         self._startVerify()
@@ -580,14 +580,14 @@ class QRLoginWidget(QWidget):
             sessdata = self._credential.get('SESSDATA', '')
             source = 'URL参数'
 
-        logging.info(f'[LOGIN] SESSDATA 来源={source}, 长度={len(sessdata)}, '
-                     f'前20字符={sessdata[:20]}')
+        logging.info(f'[LOGIN] SESSDATA source={source}, length={len(sessdata)}')
 
         if not sessdata:
             self._qrStatus.setText('登录成功但获取凭据失败，请重试')
             logging.error('[LOGIN] 登录成功但 SESSDATA 为空!')
             return
 
+        self._credential["SESSDATA"] = sessdata
         self._sessdata = sessdata
         logging.info(f'[LOGIN] 发射 sessionData 信号 (len={len(sessdata)})')
         self.sessionData.emit(sessdata)

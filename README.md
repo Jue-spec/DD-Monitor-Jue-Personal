@@ -1,12 +1,20 @@
 <!-- Modified for DD Monitor Jue Personal on 2026-12-02. -->
 
-> **DD Monitor Jue Personal** · [Fork changes and Windows setup](JUE-PERSONAL.md)
+# DD Monitor Jue Personal
 
-# DD Monitor
+Windows 免安装的 B 站多直播间播放器。下载 Windows x64 ZIP，解压整个文件夹，双击 `DDMonitor.exe` 即可使用。
 
-B站多窗口直播监控工具。基于 PySide6 和 MPV，支持同时观看最多 32 个直播间，实时弹幕显示，低资源占用。
+[下载 Windows 免安装版](https://github.com/Jue-spec/DD-Monitor-Jue-Personal/releases/latest) · [版本说明与源码运行](JUE-PERSONAL.md)
 
----
+## 主要功能
+
+- **多路同屏与主屏布局**：四路平铺，也可以把大画面放在上、下、左、右。点小窗切换主屏，双击放大或返回多窗口。
+- **拖动交换画面**：拖到目标窗口时亮起边框，松手即交换，两路保持播放。
+- **多窗同时出声**：多窗口时各路都可以出声，双击放大时只听当前直播间。
+- **沉浸模式与实时弹幕**：隐藏菜单和卡片槽，鼠标移到顶部临时显示菜单。右下角滑条实时调字号，支持一键关闭全部弹幕或让弹幕跟随主屏。
+- **快速添加直播间**：批量输入房号，也能在「关注添加」中按主播名筛选。
+
+以下保留上游 v3.51 的说明。
 
 ## 关于本项目
 

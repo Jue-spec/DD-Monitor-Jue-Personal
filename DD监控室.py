@@ -1564,7 +1564,7 @@ if __name__ == '__main__':
     # 应用qss
     # Qt6 默认启用高 DPI，无需手动设置 AA_EnableHighDpiScaling
     app = QApplication(sys.argv)
-    with open(os.path.join(application_path, 'utils/qdark.qss'), 'r') as f:
+    with open(os.path.join(application_path, 'utils/qdark.qss'), encoding='utf-8') as f:
         qss = f.read()
     app.setStyleSheet(qss)
     app.setFont(QFont('微软雅黑', 9))

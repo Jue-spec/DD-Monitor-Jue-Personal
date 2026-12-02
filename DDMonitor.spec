@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
+# Modified for DD Monitor Jue Personal on 2026-12-02. See WINDOWS-PORTABLE.md.
 from PyInstaller.utils.hooks import collect_submodules
 
-block_cipher = None
 a_bilibili_hiddenimports = collect_submodules('bilibili_api.clients')
 
 # PySide6 exclude modules
@@ -55,13 +55,8 @@ a = Analysis(['DD监控室.py'],
              hookspath=[],
              runtime_hooks=[],
              excludes=pyqt_exc,
-             win_no_prefer_redirects=False,
-             win_private_assemblies=False,
-             cipher=block_cipher,
              noarchive=False)
-pyz = PYZ(a.pure,
-          a.zipped_data,
-          cipher=block_cipher)
+pyz = PYZ(a.pure)
 exe = EXE(pyz,
           a.scripts,
           [],
@@ -75,7 +70,6 @@ exe = EXE(pyz,
           console=False )
 coll = COLLECT(exe,
                a.binaries,
-               a.zipfiles,
                a.datas,
                strip=False,
                upx=False,
